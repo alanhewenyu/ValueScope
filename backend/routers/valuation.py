@@ -161,7 +161,6 @@ def get_wacc(
     return result
 
 
-@router.post("/dcf")
 def _growth_margin_payload(sens_table):
     """The growth × margin sensitivity as JSON: table[i][j] is the value at
     growth_rates[i] (Years 2-5 revenue growth) and margins[j] (EBIT margin),
@@ -175,6 +174,7 @@ def _growth_margin_payload(sens_table):
     }
 
 
+@router.post("/dcf")
 def run_dcf(params: DCFParams):
     """Run DCF valuation with given parameters.
 
@@ -199,6 +199,9 @@ def run_dcf(params: DCFParams):
     profile = _ensure_profile_complete(profile, financial_data, normalized)
 
     share_info = get_company_share_float(normalized, params.apikey, company_profile=profile)
+    shares = share_info.get("outstandingShares") or 0
+    if not np.isfinite(shares) or shares <= 0:
+        raise HTTPException(status_code=503, detail="Outstanding share count unavailable")
     summary_df = financial_data["summary"]
 
     # Prepare base year data
@@ -295,7 +298,10 @@ def run_dcf(params: DCFParams):
                 from modeling.data import fetch_forex_akshare
                 forex_rate = fetch_forex_akshare(reported_currency, stock_currency)
         except Exception as e:
-            logger.debug("share float fetch failed: %s", e)
+            logger.debug("Forex lookup failed: %s", e)
+        if not forex_rate or not np.isfinite(forex_rate) or forex_rate <= 0:
+            # Never label an unconverted intrinsic value with the trading currency.
+            raise HTTPException(status_code=503, detail="Exchange rate unavailable")
 
     # Sensitivity
     sens_table = sensitivity_analysis(
@@ -325,7 +331,7 @@ def run_dcf(params: DCFParams):
         dcf_price_converted = dcf_price
 
     # Verdict
-    if market_price and dcf_price_converted:
+    if market_price and market_price > 0 and dcf_price_converted is not None:
         diff_pct = (dcf_price_converted - market_price) / market_price
     else:
         diff_pct = 0

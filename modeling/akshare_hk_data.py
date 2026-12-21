@@ -3,10 +3,11 @@
 Primary data source for HK stocks. yfinance is retained as a secondary
 cross-validation source and can be removed once enough stocks are verified.
 
-API: ak.stock_financial_hk_report_em(stock, symbol, indicator)
+API: use positional arguments (stock, statement, period). AKShare renamed
+the keyword arguments from stock/symbol/indicator to symbol/indicator/period.
   - stock: "00700" (5-digit padded code)
-  - symbol: "利润表" | "资产负债表" | "现金流量表"
-  - indicator: "年度" (annual) | "报告期" (all periods, cumulative YTD)
+  - statement: "利润表" | "资产负债表" | "现金流量表"
+  - period: "年度" (annual) | "报告期" (all periods, cumulative YTD)
 
 Data format: flat rows with (REPORT_DATE, STD_ITEM_CODE, STD_ITEM_NAME, AMOUNT).
 Each report date has multiple rows (one per financial item).
@@ -35,6 +36,21 @@ def _get_ak():
         import akshare as _ak
         ak = _ak
     return ak
+
+
+def hk_report(stock, statement, period):
+    """Normalize the two AKShare schemas at a single provider boundary."""
+    table = _get_ak().stock_financial_hk_report_em(stock, statement, period)
+    table = table.rename(columns={
+        "报告期": "REPORT_DATE", "报告期类型代码": "DATE_TYPE_CODE",
+        "项目代码": "STD_ITEM_CODE", "项目名称": "STD_ITEM_NAME",
+        "金额": "AMOUNT", "股票简称": "SECURITY_NAME_ABBR",
+        "标准报告期": "STD_REPORT_DATE", "财年截止日": "FISCAL_YEAR",
+    })
+    required = {"REPORT_DATE", "DATE_TYPE_CODE", "STD_ITEM_CODE", "AMOUNT"}
+    if table.empty or not required.issubset(table.columns):
+        raise ValueError(f"Missing HK statement fields for {stock} ({statement})")
+    return table
 
 
 def _detect_hk_currency(stock):
@@ -142,6 +158,7 @@ _IS_CODES = {
     'int_income':     '004011200',  # 利息收入
     'fin_cost':       '004011201',  # 融资成本
     'ebt':            '004011999',  # 除税前溢利
+    'net_income':     '004025002',  # 股东应占溢利
     'tax':            '004012001',  # 税项
 }
 
@@ -168,8 +185,7 @@ def fetch_akshare_hk_income_statement(ticker, period='annual', historical_period
     print(S.info(f"Fetching HK income statement from akshare for {stock}..."))
 
     # Always fetch all periods for TTM support
-    full_df = _get_ak().stock_financial_hk_report_em(
-        stock=stock, symbol='利润表', indicator='报告期')
+    full_df = hk_report(stock, '利润表', '报告期')
 
     full_cumulative_df = full_df.copy()
     grouped, dates = _pivot_report(full_df)
@@ -203,6 +219,8 @@ def fetch_akshare_hk_income_statement(ticker, period='annual', historical_period
             'operatingIncome':  items.get(_IS_CODES['operating'], 0),
             'interestExpense':  items.get(_IS_CODES['fin_cost'], 0),
             'interestIncome':   items.get(_IS_CODES['int_income'], 0),
+            'netIncome':        items.get(_IS_CODES['net_income'],
+                                          items.get(_IS_CODES['ebt'], 0) - items.get(_IS_CODES['tax'], 0)),
             'incomeBeforeTax':  items.get(_IS_CODES['ebt'], 0),
             'incomeTaxExpense': items.get(_IS_CODES['tax'], 0),
         })
@@ -312,8 +330,7 @@ def fetch_akshare_hk_balance_sheet(ticker, period='annual', historical_periods=5
     print(S.info(f"Fetching HK balance sheet from akshare for {stock}..."))
 
     # Always fetch all periods (needed for TTM BS lookup)
-    full_df = _get_ak().stock_financial_hk_report_em(
-        stock=stock, symbol='资产负债表', indicator='报告期')
+    full_df = hk_report(stock, '资产负债表', '报告期')
 
     grouped, dates = _pivot_report(full_df)
 
@@ -398,8 +415,7 @@ def fetch_akshare_hk_cashflow(ticker, period='annual', historical_periods=5):
     print(S.info(f"Fetching HK cash flow statement from akshare for {stock}..."))
 
     # Always fetch all periods for TTM support
-    full_df = _get_ak().stock_financial_hk_report_em(
-        stock=stock, symbol='现金流量表', indicator='报告期')
+    full_df = hk_report(stock, '现金流量表', '报告期')
 
     full_cumulative_df = full_df.copy()
     grouped, dates = _pivot_report(full_df)
@@ -459,7 +475,7 @@ def fetch_akshare_hk_key_metrics(ticker, balance_sheets, income_statements,
             if invested_capital > 0:
                 roic_val = ebit * (1 - tax_rate) / invested_capital
 
-            net_income = ebt - tax
+            net_income = inc.get('netIncome', ebt - tax)
             if total_equity > 0:
                 roe_val = net_income / total_equity
 
@@ -480,7 +496,7 @@ def fetch_akshare_hk_company_profile(ticker):
     """Fetch HK company profile from akshare sources.
 
     Combines data from multiple lightweight APIs:
-    - stock_hk_hist: latest price
+    - Sina or Eastmoney history: latest price
     - stock_individual_basic_info_hk_xq: company name
     - stock_hk_valuation_baidu: market cap
 
@@ -514,13 +530,20 @@ def fetch_akshare_hk_company_profile(ticker):
         pass
 
     # 2. Fallback: akshare sources
-    # Price from historical data (fast, single stock)
-    try:
-        hist = _get_ak().stock_hk_hist(symbol=stock, period='daily', adjust='')
-        if not hist.empty:
-            profile['price'] = float(hist.iloc[-1]['收盘'])
-    except Exception as e:
-        print(S.warning(f"  Failed to get HK price: {e}"))
+    from .data import _ak_endpoint
+    ak = _get_ak()
+    for current, old, kwargs in (
+        ('stock_hk_hist_sina', 'stock_hk_daily', {}),
+        ('stock_hk_hist_em', 'stock_hk_hist', {'period': 'daily'}),
+    ):
+        try:
+            hist = _ak_endpoint(ak, current, old)(symbol=stock, adjust='', **kwargs)
+            close = float(hist.iloc[-1]['close' if 'close' in hist else '收盘'])
+            if close > 0:
+                profile['price'] = close
+                break
+        except Exception as e:
+            print(S.warning(f"HK price unavailable via {current} ({type(e).__name__})"))
 
     # Company name from xueqiu
     try:
@@ -619,6 +642,10 @@ def _compute_hk_ttm_income(ticker, full_cumulative_df=None):
         'operatingIncome':  ttm_val(_IS_CODES['operating']),
         'interestExpense':  ttm_val(_IS_CODES['fin_cost']),
         'interestIncome':   ttm_val(_IS_CODES['int_income']),
+        'netIncome': (ttm_val(_IS_CODES['net_income'])
+                      if all(_IS_CODES['net_income'] in period
+                             for period in (latest_items, prior_fy_items, prior_same_items))
+                      else ttm_val(_IS_CODES['ebt']) - ttm_val(_IS_CODES['tax'])),
         'incomeBeforeTax':  ttm_val(_IS_CODES['ebt']),
         'incomeTaxExpense': ttm_val(_IS_CODES['tax']),
         '_latest_quarter':  month_to_quarter.get(latest_month, f'Q{(latest_month-1)//3+1}'),

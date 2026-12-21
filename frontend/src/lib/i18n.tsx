@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from "react";
+import { createContext, useContext, useSyncExternalStore, useEffect, useCallback, type ReactNode } from "react";
 
 // ── Supported locales ──────────────────────────────────────────────
 
@@ -138,7 +138,7 @@ const en = {
 
   // DCF
   dcfValuation: "Custom DCF Valuation",
-  dcfIntro: (ticker: string) => `Adjust assumptions below to run a 10-year DCF model for ${ticker}. Parameters are pre-filled with historical averages.`,
+  dcfIntro: (ticker: string) => `Adjust assumptions below to run a 10-year DCF model for ${ticker}. Starting assumptions use recent reports and historical averages.`,
   revenueGrowthAssumptions: "Revenue Growth Assumptions",
   revenueGrowthPhase1: "Year 1 Revenue Growth (%)",
   revenueGrowthPhase1Desc: "Near-term growth based on latest annual + analyst guidance",
@@ -557,7 +557,7 @@ const zh: Translations = {
   dimMomentumFactors: "12-1M 回报 (50%) · 6-1M 回报 (50%) — 跳过最近 1 个月",
 
   dcfValuation: "自定义 DCF 估值",
-  dcfIntro: (ticker: string) => `调整下方假设参数以运行 ${ticker} 的 10 年 DCF 模型。参数已预填充为历史平均值。`,
+  dcfIntro: (ticker: string) => `调整下方假设参数以运行 ${ticker} 的 10 年 DCF 模型。初始假设参考近期财报和历史均值，请按你的判断调整。`,
   revenueGrowthAssumptions: "营收增长假设",
   revenueGrowthPhase1: "第 1 年营收增长 (%)",
   revenueGrowthPhase1Desc: "近期增长，基于最新年报和分析师指引",
@@ -870,22 +870,30 @@ const I18nContext = createContext<I18nContextValue>({
 
 // ── Provider ───────────────────────────────────────────────────────
 
-export function I18nProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocaleState] = useState<Locale>("en");
+function browserLocale(): Locale {
+  const saved = localStorage.getItem(STORAGE_KEY);
+  if (saved === "zh" || saved === "en") return saved;
+  return navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
 
-  // Restore from localStorage on mount
+function subscribeLocale(notify: () => void) {
+  window.addEventListener("storage", notify);
+  window.addEventListener("valuescope-language", notify);
+  return () => {
+    window.removeEventListener("storage", notify);
+    window.removeEventListener("valuescope-language", notify);
+  };
+}
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const locale = useSyncExternalStore(subscribeLocale, browserLocale, (): Locale => "en");
   useEffect(() => {
-    const saved = localStorage.getItem(STORAGE_KEY) as Locale | null;
-    if (saved && translations[saved]) {
-      setLocaleState(saved);
-    }
-  }, []);
+    document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+  }, [locale]);
 
   const setLocale = useCallback((l: Locale) => {
-    setLocaleState(l);
     localStorage.setItem(STORAGE_KEY, l);
-    // Also update <html lang>
-    document.documentElement.lang = l === "zh" ? "zh-CN" : "en";
+    window.dispatchEvent(new Event("valuescope-language"));
   }, []);
 
   return (

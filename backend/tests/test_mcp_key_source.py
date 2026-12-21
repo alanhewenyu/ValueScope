@@ -59,3 +59,18 @@ def test_phase_2_returns_a_valuation(monkeypatch, request_meta):
     )
     assert result["phase"] == "valuation"
     assert result["summary"]["intrinsic_value_per_share"] == 120.0
+
+
+def test_phase_2_without_quote_has_no_upside_or_verdict(monkeypatch, request_meta):
+    request_meta(fmp_key="", fmp_key_source="")
+    monkeypatch.setattr(mcp_server, "_track", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server, "_run_dcf_endpoint", lambda params: {
+        "dcf_price": 120.0, "market_price": 0, "currency": "HKD", "diff_pct": 0,
+    })
+    result = mcp_server.run_dcf(
+        "0700.HK", revenue_growth_1=10, revenue_growth_2=8, ebit_margin=35,
+        convergence=3, revenue_invested_capital_ratio_1=2,
+        revenue_invested_capital_ratio_2=2, revenue_invested_capital_ratio_3=2,
+    )
+    assert result["summary"]["upside_pct"] is None
+    assert result["summary"]["verdict"].startswith("unavailable")

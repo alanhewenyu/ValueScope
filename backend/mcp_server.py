@@ -704,6 +704,9 @@ def run_dcf(
     )
     result["disclaimer"] = DISCLAIMER
 
+    has_quote = (result.get("market_price") or 0) > 0
+    if not has_quote:
+        result["market_price"] = result["diff_pct"] = None
     diff = result.get("diff_pct") or 0
     result["phase"] = "valuation"
     result["summary"] = {
@@ -712,8 +715,8 @@ def run_dcf(
         "intrinsic_value_per_share": result.get("dcf_price_converted", result.get("dcf_price")),
         "market_price": result.get("market_price"),
         "currency": result.get("currency"),
-        "upside_pct": round(diff * 100, 1),
-        "verdict": _verdict(diff),
+        "upside_pct": round(diff * 100, 1) if has_quote else None,
+        "verdict": _verdict(diff) if has_quote else "unavailable (暂无有效市价)",
         "assumptions_filled_from_historical_defaults": defaults_used or None,
     }
     result["presentation_guide"] = PRESENTATION_GUIDE

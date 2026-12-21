@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { Search, Loader2 } from "lucide-react";
+import { ArrowRight, Search, Loader2 } from "lucide-react";
 import { searchStocks, type SearchResult } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSettings } from "@/lib/settings";
@@ -29,7 +29,10 @@ function ensureTickerCache() {
 }
 
 function localSearch(q: string, limit = 8): SearchResult[] {
-  if (!_tickerCache || !q) return [];
+  if (!q) return [];
+  if (q === "腾讯控股" || q === "腾讯") return [{ symbol: "0700.HK", name: "腾讯控股", exchange: "HKSE" }];
+  if (!_tickerCache) return [];
+  const hkCode = /^0?\d{1,4}$/.test(q) ? q.padStart(4, "0").slice(-4) + ".HK" : "";
   const ql = q.toLowerCase();
   const qu = q.toUpperCase();
 
@@ -42,7 +45,7 @@ function localSearch(q: string, limit = 8): SearchResult[] {
     const nl = t.n.toLowerCase();
     const entry: SearchResult = { symbol: t.s, name: t.n, exchange: t.x || "" };
 
-    if (sl === ql) {
+    if (sl === ql || t.s === hkCode) {
       exact.push(entry);
     } else if (t.s.startsWith(qu)) {
       if (starts.length < limit) starts.push(entry);
@@ -58,7 +61,7 @@ function localSearch(q: string, limit = 8): SearchResult[] {
 
 export default function SearchBar({ size = "md", className = "" }: SearchBarProps) {
   const router = useRouter();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { fmpApiKey } = useSettings();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
@@ -121,41 +124,49 @@ export default function SearchBar({ size = "md", className = "" }: SearchBarProp
     setQuery(val);
     if (debounceRef.current) clearTimeout(debounceRef.current);
     // Instant local search + debounced API search
-    const local = localSearch(val);
-    if (local.length > 0) {
-      setResults(local);
-      setShowDropdown(true);
-      setSelectedIdx(-1);
-    }
-    debounceRef.current = setTimeout(() => doSearch(val), 300);
+    ++searchIdRef.current;
+    const local = localSearch(val.trim());
+    setResults(local);
+    setShowDropdown(local.length > 0);
+    setLoading(false);
+    setSelectedIdx(-1);
+    debounceRef.current = setTimeout(() => doSearch(val.trim()), 300);
   };
 
   const navigate = (symbol: string) => {
+    ++searchIdRef.current;
+    clearTimeout(debounceRef.current);
     setShowDropdown(false);
+    setLoading(false);
     setQuery(symbol);
-    router.push(`/stock/${encodeURIComponent(symbol)}`);
+    router.push(`/stock/${encodeURIComponent(symbol)}${size === "lg" ? "/dcf" : ""}`);
   };
 
   const isChinese = (s: string) => /[\u4e00-\u9fff]/.test(s);
 
   const navigateOrSearch = async (raw: string) => {
+    if (!raw) { inputRef.current?.focus(); return; }
+    clearTimeout(debounceRef.current);
+    const id = ++searchIdRef.current;
     if (results.length > 0) {
-      navigate(results[0].symbol);
+      navigate((results[selectedIdx] ?? results[0]).symbol);
       return;
     }
     if (isChinese(raw) || /^\d{1,6}$/.test(raw)) {
       try {
         const data = await searchStocks(raw, fmpApiKey);
+        if (id !== searchIdRef.current) return;
         if (data.length > 0) {
           navigate(data[0].symbol);
           return;
         }
       } catch { /* fall through */ }
     }
-    navigate(raw.toUpperCase());
+    if (id === searchIdRef.current) navigate(raw.toUpperCase());
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (!showDropdown) {
       if (e.key === "Enter" && query.trim()) {
         navigateOrSearch(query.trim());
@@ -196,6 +207,7 @@ export default function SearchBar({ size = "md", className = "" }: SearchBarProp
   }, []);
 
   const isLg = size === "lg";
+  const hint = isLg ? (locale === "zh" ? "公司名称或股票代码" : "Company or ticker") : t.searchPlaceholder;
 
   return (
     <div className={`relative ${className}`}>
@@ -212,13 +224,21 @@ export default function SearchBar({ size = "md", className = "" }: SearchBarProp
           onChange={handleChange}
           onKeyDown={handleKeyDown}
           onFocus={() => results.length > 0 && setShowDropdown(true)}
-          placeholder={t.searchPlaceholder}
+          placeholder={hint}
+          aria-label={hint}
+          enterKeyHint="search"
           className={`w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl
             focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent
             placeholder:text-gray-400 text-gray-900 dark:text-white
-            ${isLg ? "pl-11 pr-10 py-4 text-lg" : "pl-10 pr-9 py-2.5 text-sm"}`}
+            ${isLg ? "pl-10 sm:pl-12 pr-24 sm:pr-36 py-4 sm:py-5 text-base sm:text-lg shadow-[0_8px_36px_-12px_rgba(37,99,235,0.24)]" : "pl-10 pr-9 py-2.5 text-sm"}`}
         />
-        {loading && (
+        {isLg ? (
+          <button type="button" onClick={() => navigateOrSearch(query.trim())}
+            className="absolute inset-y-2 right-2 flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-sm font-medium text-white hover:bg-blue-700 sm:px-5">
+            {locale === "zh" ? "估值" : "Value"}
+            {loading ? <Loader2 className="size-4 animate-spin" /> : <ArrowRight className="size-4" />}
+          </button>
+        ) : loading && (
           <Loader2
             className={`absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-gray-400 ${
               isLg ? "w-5 h-5" : "w-4 h-4"

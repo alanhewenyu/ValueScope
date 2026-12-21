@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { ArrowRight, History, PieChart, Plug } from "lucide-react";
 import SearchBar from "@/components/SearchBar";
 import LanguageToggle from "@/components/LanguageToggle";
 import { useI18n } from "@/lib/i18n";
@@ -25,152 +26,99 @@ export default function Home() {
     return () => document.removeEventListener("mousedown", handleClick);
   }, [menuOpen]);
 
+  const zh = locale === "zh";
+  const examples = [
+    ["600519.SS", zh ? "贵州茅台" : "Moutai"],
+    ["0700.HK", zh ? "腾讯控股" : "Tencent"],
+    ["300750.SZ", zh ? "宁德时代" : "CATL"],
+  ];
+
   return (
-    <div className="min-h-screen flex flex-col">
-      {/* Floating top-right nav — links hidden on mobile to avoid overlap */}
-      <div className="absolute top-4 right-4 z-40 flex items-center gap-3 sm:gap-4 text-sm text-gray-500 dark:text-gray-400">
-        <Link href="/history" className="hidden sm:inline hover:text-gray-900 dark:hover:text-white transition-colors">
-          {locale === "zh" ? "估值记录" : "History"}
-        </Link>
-        <Link href="/portfolio" className="hidden sm:inline hover:text-gray-900 dark:hover:text-white transition-colors">
-          {locale === "zh" ? "投资组合" : "Portfolio Tracker"}
-        </Link>
-        {/* MCP sits last in the link group site-wide (matches shared Navbar) */}
-        <Link
-          href="/mcp"
-          onClick={() => trackEvent("mcp_docs_click", { link_location: "home_nav" })}
-          className="font-medium text-violet-600 dark:text-violet-400 hover:text-violet-800 dark:hover:text-violet-300 transition-colors"
-        >
-          🔌 MCP
-        </Link>
-        <LanguageToggle />
-        {!authLoading && !user && (
-          <Link
-            href="/auth"
-            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors"
-          >
-            {t.authLogin}
+    <div className="flex min-h-[calc(100svh-10rem)] flex-col">
+      <header className="mx-auto flex w-full max-w-6xl items-center justify-between px-4 py-5 sm:px-8 sm:py-7">
+        <span className="inline-flex items-center gap-1.5 text-base min-[370px]:gap-2 min-[370px]:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+          <svg className="size-6 min-[370px]:size-8" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="9" fill="#2259df" />
+            <path d="M7 10l8 13L25 7" fill="none" stroke="white" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round" />
+            <circle cx="24" cy="22" r="2.5" fill="#9ddfff" />
+          </svg>
+          ValueScope
+        </span>
+        <nav className="flex items-center gap-2 min-[370px]:gap-3 whitespace-nowrap text-sm text-slate-600 sm:gap-6 dark:text-slate-300">
+          <Link href="/history" aria-label={zh ? "估值记录" : "History"} className="hover:text-blue-600">
+            <History className="size-5 sm:hidden" /><span className="hidden sm:inline">{zh ? "估值记录" : "History"}</span>
           </Link>
-        )}
-        {!authLoading && user && (
-          <div className="relative" ref={menuRef}>
-            <button
-              onClick={() => setMenuOpen(!menuOpen)}
-              className="w-7 h-7 rounded-full bg-blue-600 text-white text-xs flex items-center justify-center font-medium hover:bg-blue-700 transition-colors"
-            >
-              {user.email[0].toUpperCase()}
-            </button>
-            {menuOpen && (
-              <div className="absolute right-0 top-full mt-2 w-48 bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 shadow-lg py-2 z-50">
-                <div className="px-4 py-2 text-xs text-gray-500 dark:text-gray-400 truncate border-b border-gray-100 dark:border-gray-800">
-                  {user.email}
-                </div>
-                <button
-                  onClick={() => { logout(); setMenuOpen(false); router.push("/"); }}
-                  className="w-full text-left px-4 py-2 text-sm text-red-600 dark:text-red-400 hover:bg-gray-100 dark:hover:bg-gray-800"
-                >
-                  {t.authLogout}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-      {/* Hero section — pt on mobile clears the absolutely-positioned nav
-          above, which otherwise sits on top of the ValueScope wordmark. */}
-      <main className="flex-1 flex flex-col items-center justify-center px-4 pt-16 sm:pt-0">
-        <div className="text-center w-full max-w-2xl mx-auto">
-          <h1 className="text-3xl sm:text-5xl font-bold text-gray-900 dark:text-white mb-3 tracking-tight">
-            <span className="text-3xl sm:text-4xl mr-2">🎯</span> ValueScope
-          </h1>
-          {/* The subtitle already states the MCP pitch — "the engine your AI
-              can call" — so it carries the link rather than a separate CTA
-              competing with the feature cards below. The arrow is the only
-              affordance; the copy itself stays the same weight as before. */}
-          <p className="mb-2">
+          <Link href="/portfolio" aria-label={zh ? "投资组合" : "Portfolio"} className="hover:text-blue-600">
+            <PieChart className="size-5 sm:hidden" /><span className="hidden sm:inline">{zh ? "投资组合" : "Portfolio"}</span>
+          </Link>
+          <LanguageToggle />
+          {!authLoading && !user && (
             <Link
-              href="/mcp"
-              onClick={() => trackEvent("mcp_docs_click", { link_location: "home_subtitle" })}
-              className="group inline-block text-base sm:text-lg text-gray-500 dark:text-gray-400 hover:text-violet-600 dark:hover:text-violet-400 transition-colors"
+              href="/auth"
+              className="px-2 min-[370px]:px-3 py-1.5 bg-slate-900 hover:bg-blue-700 dark:bg-slate-700 text-white text-xs font-medium rounded-lg transition-colors"
             >
-              {t.heroSubtitle}
-              <span className="inline-block ml-1.5 text-violet-500 dark:text-violet-400 transition-transform group-hover:translate-x-0.5">
-                →
-              </span>
+              {t.authLogin}
             </Link>
-          </p>
-          <p className="text-xs sm:text-sm text-gray-400 dark:text-gray-500 mb-8">
-            {t.heroTagline}
-          </p>
+          )}
+          {!authLoading && user && (
+            <div className="relative" ref={menuRef}>
+              <button
+                aria-label={user.email} aria-expanded={menuOpen}
+                onClick={() => setMenuOpen(!menuOpen)}
+                className="w-7 h-7 rounded-full bg-blue-600 text-white text-xs flex items-center justify-center font-medium hover:bg-blue-700 transition-colors"
+              >
+                {user.email[0].toUpperCase()}
+              </button>
+              {menuOpen && (
+                <div className="absolute right-0 top-full mt-2 w-48 bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 shadow-lg py-2 z-50">
+                  <div className="px-4 py-2 text-xs text-gray-500 dark:text-gray-400 truncate border-b border-gray-100 dark:border-gray-800">
+                    {user.email}
+                  </div>
+                  <button
+                    onClick={() => { logout(); setMenuOpen(false); router.push("/"); }}
+                    className="w-full text-left px-4 py-2 text-sm text-red-600 dark:text-red-400 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  >
+                    {t.authLogout}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </nav>
+      </header>
 
-          <SearchBar size="lg" className="w-full mb-6" />
-
-          <p className="text-xs text-gray-400 dark:text-gray-500">
-            {t.heroSupports}
-          </p>
+      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-4 py-12 text-center sm:px-8 sm:pb-20">
+        <h1 className="text-[clamp(1.65rem,7.5vw,3.5rem)] font-bold leading-tight tracking-tight text-slate-950 dark:text-white">
+          {zh ? <>这只股票<span className="text-blue-600 dark:text-blue-400">值多少钱</span>？</> :
+            <>What’s a stock <span className="text-blue-600 dark:text-blue-400">worth?</span></>}
+        </h1>
+        <p className="mt-4 max-w-xl text-balance text-sm leading-6 text-slate-600 sm:text-lg dark:text-slate-300">
+          {zh ? <>根据历史财报调整增长率和利润率，<br className="sm:hidden" />用 DCF 估算每股价值。</> :
+            "Start with company financials. Adjust growth and margins to estimate fair value per share with a DCF model."}
+        </p>
+        <SearchBar size="lg" className="mt-8 w-full max-w-2xl sm:mt-10" />
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-2 text-xs sm:gap-x-4 sm:text-sm">
+          <span className="text-slate-500 dark:text-slate-400">{zh ? "试算" : "Try"}</span>
+          {examples.map(([symbol, name]) => (
+            <Link key={symbol} prefetch={false} href={`/stock/${symbol}/dcf`}
+              onClick={() => trackEvent("home_example_click", { ticker: symbol })}
+              className="rounded-md px-1.5 py-2 font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 dark:text-slate-200 dark:hover:bg-slate-800">
+              {name}<span className="ml-1.5 hidden font-mono text-xs text-slate-500 sm:inline dark:text-slate-400">{symbol}</span>
+            </Link>
+          ))}
         </div>
-
-        {/* Feature cards */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 max-w-4xl mx-auto mt-8 sm:mt-16">
-          <FeatureCard
-            icon="📊"
-            title={t.featureDCFTitle}
-            description={t.featureDCFDesc}
-          />
-          <FeatureCard
-            icon="📈"
-            title={t.featureRelTitle}
-            description={t.featureRelDesc}
-          />
-          <FeatureCard
-            icon="📐"
-            title={t.featureScoringTitle}
-            description={t.featureScoringDesc}
-          />
-          <FeatureCard
-            icon="💼"
-            title={t.featurePortfolioTitle}
-            description={t.featurePortfolioDesc}
-          />
-        </div>
+        <p className="mt-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
+          {zh ? "A 股、港股可直接使用 · 美股、日股需 FMP API Key" :
+            "China A-shares and Hong Kong are free. US and Japan require an FMP API key."}
+        </p>
+        <Link href="/mcp" onClick={() => trackEvent("mcp_docs_click", { link_location: "home_guide" })}
+          className="group mt-16 inline-flex items-center gap-2 border-t border-slate-200 px-2 pt-6 text-xs text-slate-600 hover:text-blue-600 sm:text-sm dark:border-slate-800 dark:text-slate-300">
+          <Plug className="size-4" />
+          {zh ? "在 Claude 或 ChatGPT 中使用" : "Use in Claude or ChatGPT"}
+          <span className="font-medium text-blue-600 dark:text-blue-400">{zh ? "MCP 指南" : "MCP guide"}</span>
+          <ArrowRight className="size-4 transition-transform group-hover:translate-x-1" />
+        </Link>
       </main>
     </div>
   );
-}
-
-function FeatureCard({
-  icon,
-  title,
-  description,
-  badge,
-  href,
-  actionLabel,
-}: {
-  icon: string;
-  title: string;
-  description: string;
-  badge?: string;
-  href?: string;
-  actionLabel?: string;
-}) {
-  const card = (
-    <div className={`bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-6 hover:shadow-md transition-shadow ${href ? "cursor-pointer" : ""}`}>
-      <div className="flex items-center gap-2 mb-3">
-        <span className="text-2xl">{icon}</span>
-        <h3 className="font-semibold text-gray-900 dark:text-white">{title}</h3>
-        {badge && (
-          <span className="text-[10px] font-medium text-blue-600 bg-blue-50 dark:bg-blue-950 dark:text-blue-400 px-2 py-0.5 rounded-full">
-            {badge}
-          </span>
-        )}
-      </div>
-      <p className="text-sm text-gray-500 dark:text-gray-400 leading-relaxed">
-        {description}
-      </p>
-      {actionLabel && (
-        <p className="mt-3 text-xs font-medium text-blue-600 dark:text-blue-400">{actionLabel}</p>
-      )}
-    </div>
-  );
-  return href ? <Link href={href}>{card}</Link> : card;
 }

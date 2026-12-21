@@ -123,6 +123,10 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
     If multiple threads request the same ticker concurrently, only the first
     one fetches; the rest wait and get the cached result.
     """
+    from modeling.data import is_hk_stock
+    hk_annual = period == "annual" and is_hk_stock(ticker)
+    # The old six-hour miss could outlive a provider outage or this rollout.
+    miss_ttl = 300 if hk_annual else _NEG_TTL
     cache_key = f"{ticker}:{period}"
 
     def _memory_hit(entry):
@@ -131,10 +135,13 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
             return None
         age = time.monotonic() - entry[0]
         if entry[1] == _NO_DATA:
-            return (None,) if age < _NEG_TTL else None
+            return (None,) if age < miss_ttl else None
         return (copy.deepcopy(entry[1]),) if age < _TTL else None
 
     neg_key = _neg_cache_key(cache_key, ticker, apikey)
+
+    if hk_annual:
+        neg_key = f"{neg_key}:dual"
 
     def _hit():
         return _memory_hit(_cache.get(cache_key)) or _memory_hit(_cache.get(neg_key))
@@ -172,6 +179,14 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
         # a burst of slow A-share fetches can't saturate the thread pool.
         with fetch_slot():
             data = _raw(ticker, period, apikey, historical_periods)
+            if data is None and hk_annual:
+                # Retry the complete set, never mix fiscal periods across feeds.
+                from modeling.data import _is_cloud_mode
+                alternate = not _is_cloud_mode()
+                logger.warning("Retrying %s annual statements via %s", ticker,
+                               "AKShare" if alternate else "yfinance")
+                data = _raw(ticker, period, apikey, historical_periods,
+                            hk_use_akshare=alternate)
             if data is not None and period == "annual":
                 try:
                     from modeling.freshness import check_data_freshness
@@ -189,7 +204,7 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
             # visit (and the crawler's next sweep) don't repeat the fetch.
             _cache[neg_key] = (time.monotonic(), _NO_DATA)
             _evict_if_needed()
-            persistent_cache.put(f"finneg:{neg_key}", True, _DISK_NEG_TTL)
+            persistent_cache.put(f"finneg:{neg_key}", True, miss_ttl if hk_annual else _DISK_NEG_TTL)
 
         return data
 

@@ -85,6 +85,12 @@ async function fetchAPI<T>(path: string, options?: RequestInit & { timeoutMs?: n
       clearTimeout(timer);
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
+        // A FastAPI validation error may contain the entire input, including API keys.
+        if (Array.isArray(err.detail)) {
+          const fields = err.detail.map((item: { loc?: string[] }) => item?.loc?.[1])
+            .filter((name: unknown) => typeof name === "string" && /^[a-z_0-9]+$/i.test(name));
+          throw new ApiError(fields.join(", ") || "Invalid request", "validation", res.status);
+        }
         // Structured errors: detail = { error_code, message }
         if (err.detail && typeof err.detail === "object") {
           throw new ApiError(
@@ -498,6 +504,7 @@ export async function runDCF(params: {
 }): Promise<DCFResult> {
   return fetchAPI<DCFResult>("/api/valuation/dcf", {
     method: "POST",
+    timeoutMs: 90000, retries: 0,
     body: JSON.stringify(params),
   });
 }
@@ -507,7 +514,7 @@ export async function getDCFDefaults(
   apikey = ""
 ): Promise<DCFDefaults> {
   const params = apikey ? `?apikey=${apikey}` : "";
-  return fetchAPI<DCFDefaults>(`/api/valuation/dcf-defaults/${ticker}${params}`, { cacheKey: `dcf-defaults:${ticker}` });
+  return fetchAPI<DCFDefaults>(`/api/valuation/dcf-defaults/${ticker}${params}`, { timeoutMs: 90000, retries: 0, cacheKey: `dcf-defaults:${ticker}` });
 }
 
 export async function getBuffettValuation(

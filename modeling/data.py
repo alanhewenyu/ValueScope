@@ -329,22 +329,14 @@ def fetch_company_profile(ticker, apikey=''):
             profile['currency'] = _b_cur
         return profile
     if is_hk_stock(ticker):
-        # Try akshare first (cloud mode) or yfinance (local), with cross-fallback
-        profile = None
-        if _is_cloud_mode():
-            try:
-                from .akshare_hk_data import fetch_akshare_hk_company_profile
-                profile = fetch_akshare_hk_company_profile(ticker)
-            except Exception as e:
-                print(S.warning(f"⚠ HK akshare profile failed ({type(e).__name__}: {e}), trying yfinance..."))
-        if not profile or not profile.get('companyName') or profile.get('companyName') == ticker:
-            try:
-                from .yfinance_data import fetch_yfinance_hk_company_profile
-                profile = fetch_yfinance_hk_company_profile(ticker)
-            except Exception as e:
-                print(S.warning(f"⚠ HK yfinance profile also failed ({type(e).__name__}: {e}). Using minimal profile."))
-        if profile:
-            return profile
+        # This composite provider tries Yahoo once, then independent HK sources.
+        try:
+            from .akshare_hk_data import fetch_akshare_hk_company_profile
+            profile = fetch_akshare_hk_company_profile(ticker)
+            if profile:
+                return profile
+        except Exception as e:
+            print(S.warning(f"HK quote unavailable ({type(e).__name__})"))
         return {'companyName': ticker, 'marketCap': 0, 'beta': 1.0,
                 'country': 'Hong Kong', 'currency': 'HKD', 'exchange': 'HKSE',
                 'price': 0, 'outstandingShares': 0}
@@ -446,6 +438,11 @@ def _ticker_to_bare_code(ticker):
     return ticker.split('.')[0]
 
 
+def _ak_endpoint(provider, current, legacy):
+    """AKShare renamed daily price endpoints in 1.20.44–46."""
+    return getattr(provider, current, None) or getattr(provider, legacy)
+
+
 def _calculate_beta_akshare(ticker, years=3):
     """Calculate beta for an A-share stock against CSI 300 index using daily returns.
 
@@ -477,8 +474,8 @@ def _calculate_beta_akshare(ticker, years=3):
 
             ak = _get_ak()
             # Both APIs use Sina Finance — no conflict with Eastmoney rate limits
-            stock_df = ak.stock_zh_a_daily(symbol=sina_symbol, adjust='qfq')
-            index_df = ak.stock_zh_index_daily(symbol='sh000300')
+            stock_df = _ak_endpoint(ak, 'stock_zh_a_hist_sina', 'stock_zh_a_daily')(symbol=sina_symbol, adjust='qfq')
+            index_df = _ak_endpoint(ak, 'index_zh_daily_sina', 'stock_zh_index_daily')(symbol='sh000300')
 
             # Both return English column names: date, open, high, low, close, volume
             stock_df['date'] = pd.to_datetime(stock_df['date'])
@@ -577,7 +574,7 @@ def fetch_akshare_company_profile(ticker):
     if not _cloud:
         # eastmoney historical (push2his.eastmoney.com) — only try locally
         try:
-            hist_df = _get_ak().stock_zh_a_hist(symbol=bare_code, period='daily', adjust='qfq')
+            hist_df = _ak_endpoint(_get_ak(), 'stock_zh_a_hist_em', 'stock_zh_a_hist')(symbol=bare_code, period='daily', adjust='qfq')
             if hist_df is not None and not hist_df.empty:
                 profile['price'] = float(hist_df.iloc[-1]['收盘'])
                 print(S.muted(f"  ✓ Price from eastmoney daily: {profile['price']}"))
@@ -588,7 +585,7 @@ def fetch_akshare_company_profile(ticker):
     if profile['price'] <= 0:
         try:
             _sina_prefix = 'sh' if ticker.upper().endswith('.SS') else 'sz'
-            _sina_df = _get_ak().stock_zh_a_daily(symbol=f'{_sina_prefix}{bare_code}', adjust='qfq')
+            _sina_df = _ak_endpoint(_get_ak(), 'stock_zh_a_hist_sina', 'stock_zh_a_daily')(symbol=f'{_sina_prefix}{bare_code}', adjust='qfq')
             if _sina_df is not None and not _sina_df.empty:
                 _last = _sina_df.iloc[-1]
                 profile['price'] = float(_last['close'])
@@ -1229,7 +1226,8 @@ def _decumulate_quarterly_cf_if_needed(q_cf, summary_data=None):
     return result
 
 
-def get_historical_financials(ticker, period='annual', apikey='', historical_periods=5):
+def get_historical_financials(ticker, period='annual', apikey='', historical_periods=5,
+                              *, hk_use_akshare=None):
     from concurrent.futures import ThreadPoolExecutor
 
     if period == 'annual':
@@ -1255,7 +1253,7 @@ def get_historical_financials(ticker, period='annual', apikey='', historical_per
             # Key metrics computed from already-fetched data (no API call)
             key_metrics = fetch_akshare_key_metrics(ticker, balance_sheet, income_statement, period, historical_periods)
         elif is_hk_stock(ticker):
-            _hk_use_akshare = _is_cloud_mode()
+            _hk_use_akshare = _is_cloud_mode() if hk_use_akshare is None else hk_use_akshare
             if _hk_use_akshare:
                 # --- HK web path: akshare (东方财富, works on Streamlit Cloud) ---
                 from .akshare_hk_data import (
@@ -1696,7 +1694,7 @@ def get_historical_financials(ticker, period='annual', apikey='', historical_per
                         ttm_pbt = ttm_income['incomeBeforeTax']
                         ttm_tax_exp = ttm_income['incomeTaxExpense']
                         ttm_tax_rate = (ttm_tax_exp / ttm_pbt * 100) if ttm_pbt != 0 else summary_data[0]['Tax Rate (%)']
-                        _ttm_net_income_m = (ttm_income.get('netIncome') or (ttm_pbt - ttm_tax_exp)) / 1_000_000
+                        _ttm_net_income_m = (ttm_income.get('netIncome', ttm_pbt - ttm_tax_exp)) / 1_000_000
 
                         prev_revenue = summary_data[0]['Revenue']
                         prev_ebit = summary_data[0]['EBIT']

@@ -20,6 +20,7 @@ import {
   getRelativeValuation,
   getScores,
   getIndexMembership,
+  ApiError,
   runDCF,
   getDCFDefaults,
   runAIAnalysis,
@@ -101,18 +102,16 @@ export default function StockPageClient({
   initialTab?: TabId;
 }) {
   const { t, locale } = useI18n();
-  const { fmpApiKey, serperApiKey, deepseekApiKey, ready } = useSettings();
+  const { fmpApiKey, deepseekApiKey, ready } = useSettings();
 
   // Seed the API response cache with server-fetched data BEFORE the load
   // effect runs — the existing fetch logic then resolves instantly from
   // cache instead of paying two China→US round-trips after hydration.
-  const seeded = useRef(false);
-  if (!seeded.current) {
+  useEffect(() => {
     const decoded = decodeURIComponent(ticker);
     if (initialProfile) seedCache(`profile:${decoded}`, initialProfile);
     if (initialFinancials) seedCache(`financials:${decoded}`, initialFinancials);
-    seeded.current = true;
-  }
+  }, [initialProfile, initialFinancials, ticker]);
 
   // Initialize from server-fetched data so the first render (including SSR
   // HTML) already contains real content instead of a skeleton.
@@ -135,7 +134,33 @@ export default function StockPageClient({
   const [relVal, setRelVal] = useState<RelativeValuationData | null>(null);
   const [estimates, setEstimates] = useState<EstimatesData | null>(null);
   // Pre-fetched DCF defaults (loaded early so DCF tab opens instantly)
-  const [prefetchedDefaults, setPrefetchedDefaults] = useState<DCFDefaults | null>(null);
+  // undefined = pending, null = failed. A failed request never enables the form.
+  const [prefetchedDefaults, setPrefetchedDefaults] = useState<DCFDefaults | null>();
+  const [defaultsAttempt, setDefaultsAttempt] = useState(0);
+  const [waccPending, setWaccPending] = useState(true);
+  const [source, setSource] = useState({ ticker, fmpApiKey });
+
+  // Reset synchronously on a new stock or credential to avoid displaying the
+  // previous stock's assumptions for one render.
+  if (source.ticker !== ticker || source.fmpApiKey !== fmpApiKey) {
+    setSource({ ticker, fmpApiKey });
+    setInitialLoading(true);
+    setError("");
+    setProfile(initialProfile);
+    setFinancials(initialFinancials);
+    setPrefetchedDefaults(undefined);
+    setWacc(null);
+    setWaccPending(true);
+  }
+
+  useEffect(() => {
+    if (!ready || !ticker) return;
+    let cancelled = false;
+    getDCFDefaults(decodeURIComponent(ticker), fmpApiKey)
+      .then(d => { if (!cancelled) setPrefetchedDefaults(d); })
+      .catch(() => { if (!cancelled) setPrefetchedDefaults(null); });
+    return () => { cancelled = true; };
+  }, [ready, ticker, fmpApiKey, defaultsAttempt]);
 
   // Switch tab + sync the URL (shallow — no navigation, component stays mounted)
   const activateTab = useCallback((tab: TabId, pushUrl = true) => {
@@ -162,14 +187,6 @@ export default function StockPageClient({
     const decodedTicker = decodeURIComponent(ticker);
     const apikey = fmpApiKey;
     let cancelled = false;
-
-    setInitialLoading(true);
-    setError("");
-    // Only blank out when there was no server-fetched data — otherwise the
-    // SSR content would flash to a skeleton while the cache-seeded fetch
-    // resolves.
-    if (!initialProfile) setProfile(null);
-    if (!initialFinancials) setFinancials(null);
 
     // Track whether failures are network errors (backend down) vs data not found
     let backendDown = false;
@@ -224,12 +241,10 @@ export default function StockPageClient({
     getEstimates(decodedTicker, apikey)
       .then((d) => { if (!cancelled) setEstimates(d); })
       .catch(() => {});
-    getDCFDefaults(decodedTicker, apikey)
-      .then((d) => { if (!cancelled) setPrefetchedDefaults(d); })
-      .catch(() => {});
     getWACC(decodedTicker, apikey)
       .then((d) => { if (!cancelled) setWacc(d); })
-      .catch(() => {});
+      .catch(() => { if (!cancelled) setWacc(null); })
+      .finally(() => { if (!cancelled) setWaccPending(false); });
 
     return () => { cancelled = true; };
   }, [ticker, ready, fmpApiKey, initialProfile, initialFinancials]);
@@ -432,7 +447,20 @@ export default function StockPageClient({
             </div>
             {visitedTabs.has("dcf") && (
               <div hidden={activeTab !== "dcf"}>
-                <DCFTab ticker={decodedTicker} waccData={wacc} financials={financials} profile={profile} prefetchedDefaults={prefetchedDefaults} />
+                {prefetchedDefaults && !waccPending ? (
+                  <DCFTab key={decodedTicker} ticker={decodedTicker} waccData={wacc} financials={financials} profile={profile} defaults={prefetchedDefaults} />
+                ) : prefetchedDefaults !== null ? (
+                  <div role="status" className="flex items-center justify-center gap-2 p-10 text-sm">
+                    <Loader2 className="size-5 animate-spin text-blue-500" />{t.loadingDefaults}
+                  </div>
+                ) : (
+                  <div role="alert" className="rounded-xl border border-amber-300 p-6 text-sm">
+                    {locale === "zh" ? "暂时无法获取估值所需的财务数据，请稍后重试。" : "Financial data for this valuation is unavailable. Please try again."}
+                    <button className="ml-3 font-medium text-blue-600 dark:text-blue-400" onClick={() => { setPrefetchedDefaults(undefined); setDefaultsAttempt(n => n + 1); }}>
+                      {locale === "zh" ? "重新加载" : "Retry"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             {visitedTabs.has("relative") && (
@@ -489,17 +517,15 @@ const HistoryHint = memo(function HistoryHint({ metric, t, periodLabel, label }:
   );
 });
 
-function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
+function DCFTab({ ticker, waccData, financials, profile, defaults }: {
   ticker: string;
   waccData: { wacc: number; risk_free_rate: number; details: Record<string, unknown> } | null;
   financials: FinancialData | null;
   profile: CompanyProfile | null;
-  prefetchedDefaults?: DCFDefaults | null;
+  defaults: DCFDefaults;
 }) {
   const { t, locale } = useI18n();
   const { fmpApiKey, serperApiKey, deepseekApiKey, hasAiKeys } = useSettings();
-  const [defaults, setDefaults] = useState<DCFDefaults | null>(prefetchedDefaults || null);
-  const [defaultsLoading, setDefaultsLoading] = useState(!prefetchedDefaults);
   const [result, setResult] = useState<DCFResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -529,18 +555,20 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
   const [history, setHistory] = useState<(import("@/lib/indexeddb").SavedValuation)[]>([]);
   const [detailItem, setDetailItem] = useState<(import("@/lib/indexeddb").SavedValuation) | null>(null);
 
-  // Form state — initialized from defaults when loaded
-  const [revenueGrowth1, setRevenueGrowth1] = useState(10);
-  const [revenueGrowth2, setRevenueGrowth2] = useState(5);
-  const [ebitMargin, setEbitMargin] = useState(20);
-  const [convergence, setConvergence] = useState(5);
-  const [revIC1, setRevIC1] = useState(2.0);
-  const [revIC2, setRevIC2] = useState(1.5);
-  const [revIC3, setRevIC3] = useState(1.2);
-  const [taxRate, setTaxRate] = useState(25);
-  const [waccRate, setWaccRate] = useState(10);
+  const initial = defaults.suggested;
+  const [revenueGrowth1, setRevenueGrowth1] = useState(initial.revenue_growth_1);
+  const [revenueGrowth2, setRevenueGrowth2] = useState(initial.revenue_growth_2);
+  const [ebitMargin, setEbitMargin] = useState(initial.ebit_margin);
+  const [convergence, setConvergence] = useState(initial.convergence);
+  const [revIC1, setRevIC1] = useState(initial.revenue_invested_capital_ratio_1);
+  const [revIC2, setRevIC2] = useState(initial.revenue_invested_capital_ratio_2);
+  const [revIC3, setRevIC3] = useState(initial.revenue_invested_capital_ratio_3);
+  const [taxRate, setTaxRate] = useState(Number(((defaults.average_tax_rate ?? 0.25) * 100).toFixed(1)));
+  const [manualWacc, setWaccRate] = useState<number | null>(null);
+  const validWacc = waccData && waccData.wacc > 0.001;
+  const waccRate = manualWacc ?? (validWacc ? Number((waccData.wacc * 100).toFixed(1)) : 10);
   const [ronicMatchWacc, setRonicMatchWacc] = useState(false);
-  const [defaultsApplied, setDefaultsApplied] = useState(false);
+  const requestId = useRef(0);
   const [paramsCollapsed, setParamsCollapsed] = useState(false);
 
   // Buffett quick estimate
@@ -552,7 +580,7 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
   const autoRunTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasRunOnce = useRef(false);
 
-  // Fetch Buffett valuation in parallel with defaults
+  // Fetch Buffett valuation
   useEffect(() => {
     if (!ticker) return;
     setBuffettLoading(true);
@@ -568,65 +596,6 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
       getAIQuota().then(setAiQuota).catch(() => {});
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Apply prefetched defaults when they arrive from parent
-  useEffect(() => {
-    if (prefetchedDefaults && !defaultsApplied) {
-      setDefaults(prefetchedDefaults);
-      setDefaultsLoading(false);
-      const s = prefetchedDefaults.suggested;
-      setRevenueGrowth1(s.revenue_growth_1);
-      setRevenueGrowth2(s.revenue_growth_2);
-      setEbitMargin(s.ebit_margin);
-      setConvergence(s.convergence);
-      setRevIC1(s.revenue_invested_capital_ratio_1);
-      setRevIC2(s.revenue_invested_capital_ratio_2);
-      setRevIC3(s.revenue_invested_capital_ratio_3);
-      if (prefetchedDefaults.average_tax_rate != null) {
-        setTaxRate(parseFloat((prefetchedDefaults.average_tax_rate * 100).toFixed(1)));
-      }
-      setDefaultsApplied(true);
-    }
-  }, [prefetchedDefaults]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Fallback: load defaults on mount if not prefetched
-  useEffect(() => {
-    if (prefetchedDefaults) return; // Already handled above
-    let cancelled = false;
-    const apikey = fmpApiKey;
-    setDefaultsLoading(true);
-    getDCFDefaults(ticker, apikey)
-      .then((d) => {
-        if (cancelled) return;
-        setDefaults(d);
-        if (!defaultsApplied) {
-          const s = d.suggested;
-          setRevenueGrowth1(s.revenue_growth_1);
-          setRevenueGrowth2(s.revenue_growth_2);
-          setEbitMargin(s.ebit_margin);
-          setConvergence(s.convergence);
-          setRevIC1(s.revenue_invested_capital_ratio_1);
-          setRevIC2(s.revenue_invested_capital_ratio_2);
-          setRevIC3(s.revenue_invested_capital_ratio_3);
-          if (d.average_tax_rate != null) {
-            setTaxRate(parseFloat((d.average_tax_rate * 100).toFixed(1)));
-          }
-          setDefaultsApplied(true);
-        }
-      })
-      .catch(() => {})
-      .finally(() => { if (!cancelled) setDefaultsLoading(false); });
-    return () => { cancelled = true; };
-  }, [ticker, prefetchedDefaults]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Pre-fill WACC from parent data. Guard against degenerate values: when
-  // the quote/market-cap fetch fails upstream, the backend computes WACC=0
-  // (equity weight 0), which would silently break the DCF.
-  useEffect(() => {
-    if (waccData && defaultsApplied && waccData.wacc > 0.001) {
-      setWaccRate(parseFloat((waccData.wacc * 100).toFixed(1)));
-    }
-  }, [waccData, defaultsApplied]);
 
   // Close history dropdown on outside click
   useEffect(() => {
@@ -685,6 +654,9 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
   };
 
   const executeDCF = useCallback(async (shouldScroll: boolean) => {
+    if (autoRunTimer.current) clearTimeout(autoRunTimer.current);
+    const id = ++requestId.current;
+    if (shouldScroll) trackEvent("dcf_start", { ticker });
     setSavedId(null);
     setSavedDate("");
     setLoading(true);
@@ -707,6 +679,8 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
 
     try {
       const data = await runDCF(params);
+      if (id !== requestId.current) return;
+      if (shouldScroll) trackEvent("dcf_success", { ticker });
       setResult(data);
       // Only the first manual run counts as a conversion — the debounced
       // auto-rerun on every slider change would flood GA otherwise
@@ -716,11 +690,17 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
         setTimeout(() => resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "DCF computation failed");
+      if (id !== requestId.current) return;
+      if (shouldScroll) trackEvent("dcf_error", { ticker, status: err instanceof ApiError ? err.status : 0 });
+      hasRunOnce.current = false;
+      setResult(null);
+      setError(err instanceof ApiError && err.code === "validation"
+        ? (locale === "zh" ? "请检查估值参数 " : "Check valuation inputs ") + err.message
+        : (locale === "zh" ? "估值暂未完成，参数已保留，请重试。" : "Valuation failed. Your inputs are saved in this form. Please retry."));
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
-  }, [ticker, fmpApiKey, revenueGrowth1, revenueGrowth2, ebitMargin, convergence, revIC1, revIC2, revIC3, taxRate, waccRate, ronicMatchWacc]);
+  }, [ticker, fmpApiKey, locale, revenueGrowth1, revenueGrowth2, ebitMargin, convergence, revIC1, revIC2, revIC3, taxRate, waccRate, ronicMatchWacc]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -729,13 +709,13 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
 
   // Auto-run DCF on parameter change (debounced, only after first manual run)
   useEffect(() => {
-    if (!hasRunOnce.current || !defaultsApplied) return;
+    if (!hasRunOnce.current) return;
     if (autoRunTimer.current) clearTimeout(autoRunTimer.current);
     autoRunTimer.current = setTimeout(() => {
       executeDCF(false);
     }, 400);
     return () => { if (autoRunTimer.current) clearTimeout(autoRunTimer.current); };
-  }, [executeDCF, defaultsApplied]);
+  }, [executeDCF]);
 
   // Gap analysis handler
   const handleGapAnalysis = async () => {
@@ -981,12 +961,6 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
 
       {/* Parameter Form */}
       <div className={`relative bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 ${result && !paramsCollapsed ? "mb-6 xl:mb-0 xl:w-[420px] xl:flex-shrink-0 xl:sticky xl:top-20 xl:max-h-[calc(100vh-6rem)] xl:overflow-y-auto xl:flex xl:flex-col" : "p-6"}`}>
-        {defaultsLoading && (
-          <div className="absolute inset-0 z-20 bg-white/70 dark:bg-gray-900/70 rounded-xl flex items-center justify-center backdrop-blur-[1px]">
-            <Loader2 className="w-5 h-5 animate-spin text-blue-500" />
-            <span className="ml-2 text-sm text-gray-500">{t.loadingDefaults}</span>
-          </div>
-        )}
         <div className={`flex items-center justify-between gap-2 mb-2 flex-wrap ${result && !paramsCollapsed ? "sticky top-0 z-10 bg-white dark:bg-gray-900 px-6 pt-6 pb-2 -mb-0 rounded-t-xl" : ""}`}>
           <h3 className="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2 whitespace-nowrap">
             {t.dcfValuation}
@@ -1242,7 +1216,7 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <DCFInputField
                 label={t.taxRate}
-                desc={t.autoCalculatedEditable}
+                desc={defaults.average_tax_rate != null ? t.autoCalculatedEditable : (locale === "zh" ? "请核对税率（示例 25%）" : "Check the tax rate. 25% is an example.")}
                 value={taxRate}
                 onChange={setTaxRate}
                 step={0.5}
@@ -1251,7 +1225,7 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
               <div>
                 <DCFInputField
                   label={t.waccRate}
-                  desc={t.autoCalculatedEditable}
+                  desc={validWacc ? t.autoCalculatedEditable : (locale === "zh" ? "自动计算暂不可用，请核对折现率（示例 10%）" : "Check the discount rate. 10% is an example.")}
                   value={waccRate}
                   onChange={setWaccRate}
                   step={0.1}
@@ -1297,6 +1271,7 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
             </p>
           </div>
 
+          {error && <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{error}</p>}
           {/* Submit button — shown before first run, or in stacked (full-width) mode for re-run; hidden during AI loading */}
           {(!result || paramsCollapsed) && !aiLoading && (
             <form onSubmit={handleSubmit}>
@@ -1316,14 +1291,7 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
 
       {/* ══════ Results (right side on xl when params expanded) ══════ */}
       {/* Dim stale results while the debounced auto-rerun recomputes */}
-      <div className={`${result && !paramsCollapsed ? "xl:flex-1 xl:min-w-0" : ""} space-y-4 transition-opacity duration-200 ${loading && result ? "opacity-50" : ""}`}>
-
-      {/* Error display */}
-      {error && (
-        <div className="bg-red-50 dark:bg-red-950/30 rounded-xl border border-red-200 dark:border-red-800 p-6 text-red-600 dark:text-red-400">
-          {error}
-        </div>
-      )}
+      <div className={`${result && !paramsCollapsed ? "xl:flex-1 xl:min-w-0" : !result ? "hidden" : ""} space-y-4 transition-opacity duration-200 ${loading && result ? "opacity-50" : ""}`}>
 
       {result && (() => {
         const hasFx = result.forex_rate != null && result.reported_currency !== result.currency;
@@ -1354,18 +1322,18 @@ function DCFTab({ ticker, waccData, financials, profile, prefetchedDefaults }: {
                   </div>
                   <div>
                     <div className="text-[10px] uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-0.5">{t.marketPrice}</div>
-                    <div className="text-xl font-bold text-gray-900 dark:text-white">{formatCurrency(result.market_price, result.currency)}</div>
+                    <div className="text-xl font-bold text-gray-900 dark:text-white">{result.market_price > 0 ? formatCurrency(result.market_price, result.currency) : "—"}</div>
                   </div>
                   <div>
                     <div className="text-[10px] uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-0.5">{t.upsideDownside}</div>
                     <div className={`text-xl font-bold ${verdictColor}`}>
-                      {diffPct100 > 0 ? "+" : ""}{diffPct100.toFixed(1)}%
+                      {result.market_price > 0 ? `${diffPct100 > 0 ? "+" : ""}${diffPct100.toFixed(1)}%` : "—"}
                     </div>
                   </div>
                   {loading && <Loader2 className="w-5 h-5 animate-spin text-gray-400 shrink-0" />}
                 </div>
                 {/* Right: action buttons */}
-                {AI_VALUATION_ENABLED && (
+                {AI_VALUATION_ENABLED && result.market_price > 0 && (
                 <div className="flex items-center gap-2 flex-shrink-0">
                   <button
                     type="button"
@@ -2275,11 +2243,6 @@ const DCFInputField = memo(function DCFInputField({
 }) {
   const [localValue, setLocalValue] = useState(String(value));
   const [focused, setFocused] = useState(false);
-
-  // Sync from parent when not focused
-  useEffect(() => {
-    if (!focused) setLocalValue(String(value));
-  }, [value, focused]);
 
   return (
     <div>

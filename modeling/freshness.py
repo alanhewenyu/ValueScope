@@ -305,7 +305,8 @@ def _get_akshare_latest_date(ticker: str, market: str) -> datetime | None:
             latest = str(df["REPORT_DATE"].iloc[0])[:10]
         elif market == "HK":
             code = ticker.split(".")[0].zfill(5)
-            df = ak.stock_financial_hk_report_em(stock=code, symbol="利润表", indicator="年度")
+            from .akshare_hk_data import hk_report
+            df = hk_report(code, "利润表", "年度")
             if df.empty:
                 return None
             latest = str(df["REPORT_DATE"].iloc[0])[:10]
@@ -436,15 +437,14 @@ def _akshare_cn(ticker: str, target_date: str) -> dict | None:
 
 def _akshare_hk(ticker: str, target_date: str) -> dict | None:
     """HK stocks: long-format (row-per-item) with Chinese field names."""
-    from .data import _get_ak
-    ak = _get_ak()
+    from .akshare_hk_data import hk_report
 
     # 0700.HK → 00700
     code = ticker.split(".")[0].zfill(5)
 
     # Income statement
     try:
-        inc = ak.stock_financial_hk_report_em(stock=code, symbol="利润表", indicator="年度")
+        inc = hk_report(code, "利润表", "年度")
     except Exception:
         return None
 
@@ -459,7 +459,7 @@ def _akshare_hk(ticker: str, target_date: str) -> dict | None:
     # Balance sheet
     bs_data = {}
     try:
-        bs = ak.stock_financial_hk_report_em(stock=code, symbol="资产负债表", indicator="年度")
+        bs = hk_report(code, "资产负债表", "年度")
         bs_row = bs[bs["REPORT_DATE"].astype(str).str[:10] == target_date]
         if not bs_row.empty:
             _l = lambda name: _lookup_item(bs_row, name)
@@ -489,7 +489,7 @@ def _akshare_hk(ticker: str, target_date: str) -> dict | None:
     # Cash flow — only net totals available for HK, no capex/D&A detail
     cf_data = {}
     try:
-        cf = ak.stock_financial_hk_report_em(stock=code, symbol="现金流量表", indicator="年度")
+        cf = hk_report(code, "现金流量表", "年度")
         cf_row = cf[cf["REPORT_DATE"].astype(str).str[:10] == target_date]
         if not cf_row.empty:
             cf_data = {
