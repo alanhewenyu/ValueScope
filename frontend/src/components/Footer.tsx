@@ -2,27 +2,43 @@
 
 import { useState } from "react";
 import Image from "next/image";
+import { usePathname } from "next/navigation";
 import { useI18n } from "@/lib/i18n";
 
 export default function Footer() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const home = usePathname() === "/";
   const [showQR, setShowQR] = useState(false);
+  const disclaimer = (
+    <p className="text-xs leading-relaxed">
+      <strong className="text-gray-500 dark:text-gray-400">{t.disclaimerTitle}{locale === "zh" ? "：" : ": "}</strong>
+      {t.disclaimerBody}
+    </p>
+  );
 
   return (
     <>
-      <footer className="border-t border-gray-200 dark:border-gray-800 mt-16">
-        <div className="max-w-7xl mx-auto px-4 py-8 space-y-4">
-          {/* Disclaimer */}
-          <p className="text-xs text-gray-400 dark:text-gray-500 leading-relaxed">
-            <strong className="text-gray-500 dark:text-gray-400">{t.disclaimerTitle}:</strong>{" "}
-            {t.disclaimerBody}
-          </p>
+      <footer className={`border-t border-gray-200 dark:border-gray-800 ${home ? "shrink-0" : "mt-16"}`}>
+        <div className={home
+          ? "space-y-3 px-[var(--home-gutter)] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-slate-500 dark:text-slate-400"
+          : "mx-auto max-w-7xl space-y-4 px-4 py-8 text-gray-400 dark:text-gray-500"}>
+          {home ? (
+            <div className="home-disclaimer">
+              {disclaimer}
+              <details className="hidden text-xs leading-relaxed">
+                <summary className="cursor-pointer">
+                  <span className="font-medium">{t.disclaimerTitle}</span>
+                  {locale === "zh" ? "　仅供学习研究，不构成投资建议。" : " · For research only. Not investment advice."}
+                </summary>
+                <p className="mt-2">{t.disclaimerBody}</p>
+              </details>
+            </div>
+          ) : disclaimer}
 
-          {/* Divider */}
-          <div className="border-t border-gray-100 dark:border-gray-800/50" />
+          {!home && <div className="border-t border-gray-100 dark:border-gray-800/50" />}
 
           {/* Copyright + Contact */}
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-gray-400 dark:text-gray-500">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
             <span>{t.copyright(new Date().getFullYear())}</span>
             <div className="flex items-center gap-3">
               <a

@@ -34,8 +34,8 @@ export default function Home() {
   ];
 
   return (
-    <div className="flex min-h-[calc(100svh-10rem)] flex-col">
-      <header className="mx-auto flex w-full max-w-6xl items-center justify-between px-4 py-5 sm:px-8 sm:py-7">
+    <div className="vs-home flex flex-1 flex-col">
+      <header className="flex w-full items-center justify-between px-[var(--home-gutter)] py-[clamp(1rem,3dvh,1.75rem)]">
         <span className="inline-flex items-center gap-1.5 text-base min-[370px]:gap-2 min-[370px]:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
           <svg className="size-6 min-[370px]:size-8" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
             <rect width="32" height="32" rx="9" fill="#2259df" />
@@ -87,17 +87,17 @@ export default function Home() {
         </nav>
       </header>
 
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-4 py-12 text-center sm:px-8 sm:pb-20">
-        <h1 className="text-[clamp(1.65rem,7.5vw,3.5rem)] font-bold leading-tight tracking-tight text-slate-950 dark:text-white">
+      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-4 py-5 text-center sm:px-8">
+        <h1 className="text-[clamp(1.5rem,7.5vw,3.5rem)] font-bold leading-tight tracking-tight text-slate-950 dark:text-white">
           {zh ? <>这只股票<span className="text-blue-600 dark:text-blue-400">值多少钱</span>？</> :
-            <>What’s a stock <span className="text-blue-600 dark:text-blue-400">worth?</span></>}
+            <>What’s this stock <span className="text-blue-600 dark:text-blue-400">worth?</span></>}
         </h1>
-        <p className="mt-4 max-w-xl text-balance text-sm leading-6 text-slate-600 sm:text-lg dark:text-slate-300">
+        <p className="mt-[clamp(0.5rem,1.8dvh,1rem)] max-w-xl text-balance text-sm leading-6 text-slate-600 sm:text-lg dark:text-slate-300">
           {zh ? <>根据历史财报调整增长率和利润率，<br className="sm:hidden" />用 DCF 估算每股价值。</> :
             "Start with company financials. Adjust growth and margins to estimate fair value per share with a DCF model."}
         </p>
-        <SearchBar size="lg" className="mt-8 w-full max-w-2xl sm:mt-10" />
-        <div className="mt-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-2 text-xs sm:gap-x-4 sm:text-sm">
+        <SearchBar size="lg" className="mt-[clamp(1.25rem,4dvh,2.5rem)] w-full max-w-2xl" />
+        <div className="mt-[clamp(0.375rem,1.5dvh,1rem)] flex flex-wrap items-center justify-center gap-x-2 gap-y-2 text-xs sm:gap-x-4 sm:text-sm">
           <span className="text-slate-500 dark:text-slate-400">{zh ? "试算" : "Try"}</span>
           {examples.map(([symbol, name]) => (
             <Link key={symbol} prefetch={false} href={`/stock/${symbol}/dcf`}
@@ -107,12 +107,12 @@ export default function Home() {
             </Link>
           ))}
         </div>
-        <p className="mt-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
+        <p className="mt-1.5 text-xs leading-5 text-slate-500 dark:text-slate-400">
           {zh ? "A 股、港股可直接使用 · 美股、日股需 FMP API Key" :
             "China A-shares and Hong Kong are free. US and Japan require an FMP API key."}
         </p>
         <Link href="/mcp" onClick={() => trackEvent("mcp_docs_click", { link_location: "home_guide" })}
-          className="group mt-16 inline-flex items-center gap-2 border-t border-slate-200 px-2 pt-6 text-xs text-slate-600 hover:text-blue-600 sm:text-sm dark:border-slate-800 dark:text-slate-300">
+          className="group mt-[clamp(1rem,5dvh,3.5rem)] inline-flex items-center gap-2 border-t border-slate-200 px-2 pt-[clamp(0.75rem,2dvh,1.5rem)] text-xs text-slate-600 hover:text-blue-600 sm:text-sm dark:border-slate-800 dark:text-slate-300">
           <Plug className="size-4" />
           {zh ? "在 Claude 或 ChatGPT 中使用" : "Use in Claude or ChatGPT"}
           <span className="font-medium text-blue-600 dark:text-blue-400">{zh ? "MCP 指南" : "MCP guide"}</span>

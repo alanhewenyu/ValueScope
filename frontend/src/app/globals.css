@@ -24,3 +24,26 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+/* On the landing page, reserve the actual footer height before centering the search. */
+body:has(> .vs-home) {
+  --home-gutter: clamp(1rem, 3vw, 3rem);
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+
+/* Keep contacts in reach on short phones. Opening the full text allows normal scrolling. */
+@media (max-height: 640px) {
+  .vs-home main { padding-block: 0.5rem; }
+}
+
+@media (max-width: 639px) and (max-height: 760px) {
+  .home-disclaimer:lang(en) > p { display: none; }
+  .home-disclaimer:lang(en) > details { display: block; }
+}
+
+@media (max-width: 639px) and (max-height: 620px) {
+  .home-disclaimer > p { display: none; }
+  .home-disclaimer > details { display: block; }
+}
