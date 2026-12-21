@@ -58,7 +58,7 @@ def _detect_hk_currency(stock):
 
     Calls the same datacenter.eastmoney.com endpoint that akshare uses,
     but reads the CURRENCY field from the report summary.
-    Returns ISO code ('CNY', 'HKD', 'USD') or 'HKD' as fallback.
+    Returns ISO code ('CNY', 'HKD', 'USD') or raises if unknown.
     Result is cached per stock code.
     """
     if stock in _currency_cache:
@@ -76,14 +76,13 @@ def _detect_hk_currency(stock):
         data = r.json()
         rl = data.get('result', {}).get('data', [{}])[0].get('REPORT_LIST', [])
         if rl:
-            raw = rl[0].get('CURRENCY', '港元')
-            code = _CURRENCY_MAP.get(raw, 'HKD')
+            code = _CURRENCY_MAP[rl[0]['CURRENCY']]
             _currency_cache[stock] = code
             return code
     except Exception:
         pass
-    _currency_cache[stock] = 'HKD'
-    return 'HKD'
+    # A Hong Kong listing does not establish the currency of the statements.
+    raise ValueError("HK reporting currency unavailable")
 
 
 def _safe(val):
@@ -120,6 +119,8 @@ def _pivot_report(df):
     for _, row in df.iterrows():
         date_str = str(row['REPORT_DATE'])[:10]
         code = str(row['STD_ITEM_CODE'])
+        if pd.isna(row.get('AMOUNT')):
+            continue
         amount = _safe(row.get('AMOUNT'))
         grouped.setdefault(date_str, {})[code] = amount
     dates = sorted(grouped.keys(), reverse=True)
@@ -380,7 +381,7 @@ def _parse_hk_cf(items):
     # CapEx: negative (FMP convention: cash outflow is negative)
     capex_fixed = items.get(_CF_CODES['capex_fixed'], 0)
     capex_intang = items.get(_CF_CODES['capex_intang'], 0)
-    capex = -(capex_fixed + capex_intang)
+    capex = -abs(capex_fixed) - abs(capex_intang)
 
     # Working capital change: sum all 002xxx items except 002999 subtotal
     wc_change = sum(
@@ -618,12 +619,17 @@ def _compute_hk_ttm_income(ticker, full_cumulative_df=None):
     target_mmdd = latest_date[5:]  # "MM-DD"
     prior_same_date = None
     for d in dates:
-        if d < latest_date and d[5:] == target_mmdd and d[:4] != latest_date[:4]:
+        if d[5:] == target_mmdd and int(d[:4]) == int(latest_date[:4]) - 1:
             prior_same_date = d
             break
     if not prior_same_date:
         return None
     prior_same_items = grouped[prior_same_date]
+
+    # Missing revenue or EBIT cannot be treated as a real zero.
+    for row in (latest_items, prior_fy_items, prior_same_items):
+        if not all(_IS_CODES[k] in row for k in ('revenue', 'operating')):
+            return None
 
     # TTM = latest YTD + (prior FY - prior same-period YTD)
     def ttm_val(code):
@@ -692,7 +698,7 @@ def _compute_hk_ttm_cashflow(ticker, full_cumulative_df=None):
     target_mmdd = latest_date[5:]
     prior_same_date = None
     for d in dates:
-        if d < latest_date and d[5:] == target_mmdd and d[:4] != latest_date[:4]:
+        if d[5:] == target_mmdd and int(d[:4]) == int(latest_date[:4]) - 1:
             prior_same_date = d
             break
     if not prior_same_date:
@@ -704,11 +710,22 @@ def _compute_hk_ttm_cashflow(ticker, full_cumulative_df=None):
                 prior_fy_items.get(code, 0) -
                 prior_same_items.get(code, 0))
 
+    # Some issuers disclose just cash flow totals on interim dates.
+    # Do not label an annual figure as a measured rolling figure.
+    periods = latest_items, prior_fy_items, prior_same_items
+    if any(_CF_CODES['da'] not in row or
+           not any(_CF_CODES[k] in row for k in ('capex_fixed', 'capex_intang'))
+           for row in periods):
+        return None
+
     # D&A
     da = ttm_val(_CF_CODES['da'])
 
     # CapEx
-    capex = -(ttm_val(_CF_CODES['capex_fixed']) + ttm_val(_CF_CODES['capex_intang']))
+    latest_capex, fy_capex, prior_capex = [
+        _parse_hk_cf(row)['investmentsInPropertyPlantAndEquipment'] for row in periods
+    ]
+    capex = latest_capex + fy_capex - prior_capex
 
     # Working capital change
     def ttm_wc():
@@ -724,6 +741,7 @@ def _compute_hk_ttm_cashflow(ticker, full_cumulative_df=None):
     div_paid = -abs(ttm_val(_CF_CODES['dividends_paid'])) if ttm_val(_CF_CODES['dividends_paid']) else 0
 
     return {
+        '_latest_date': latest_date,
         'depreciationAndAmortization': da,
         'investmentsInPropertyPlantAndEquipment': capex,
         'changeInWorkingCapital': wc,

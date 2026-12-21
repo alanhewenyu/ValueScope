@@ -196,6 +196,8 @@ async def log_requests(request: Request, call_next):
     if request.method == "GET" and response.status_code == 200:
         for prefix, max_age in _CACHE_RULES:
             if path.startswith(prefix):
+                if path.upper().endswith(".HK"):
+                    max_age = min(max_age, 300)
                 response.headers["Cache-Control"] = f"public, max-age={max_age}"
                 break
     return response

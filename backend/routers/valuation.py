@@ -19,7 +19,6 @@ logger = logging.getLogger("valuescope.valuation")
 from modeling.data import (
     validate_ticker,
     _normalize_ticker,
-    fetch_forex_data,
     get_company_share_float,
     _fill_profile_from_financial_data,
 )
@@ -44,6 +43,19 @@ from modeling.constants import (
 )
 from backend.cache import get as cache_get, put as cache_put, make_key
 from backend.utils import _build_valuation_params
+from backend.market_fx import conversion
+
+
+def _valuation_rate(base, profile, apikey):
+    reported = base.get("Reported Currency")
+    traded = profile.get("currency")
+    if not reported or not traded or reported == traded:
+        return None
+    rate = conversion(reported, traded, apikey)
+    if rate is None:
+        raise HTTPException(status_code=503, detail="Exchange rate unavailable")
+    return rate
+
 
 def _ensure_profile_complete(profile, financial_data, ticker):
     """Backfill missing profile fields from financial_data.
@@ -142,7 +154,8 @@ def get_wacc(
     base_year_data["Average Tax Rate"] = financial_data["average_tax_rate"]
 
     wacc, total_erp, wacc_details = calculate_wacc(
-        base_year_data, profile, apikey, verbose=False
+        base_year_data, profile, apikey, verbose=False,
+        forex_rate=_valuation_rate(base_year_data, profile, apikey)
     )
 
     result = _safe_json({
@@ -157,7 +170,8 @@ def get_wacc(
         _mc = float(profile.get("marketCap") or 0)
     except (TypeError, ValueError):
         _mc = 0.0
-    cache_put(ck, result, ttl=1800 if _mc > 0 else 120)
+    normal_ttl = 300 if normalized.endswith(".HK") else 1800
+    cache_put(ck, result, ttl=normal_ttl if _mc > 0 else 120)
     return result
 
 
@@ -235,8 +249,9 @@ def run_dcf(params: DCFParams):
 
     # WACC
     risk_free_rate = get_risk_free_rate(profile.get("country", "United States"))
+    forex_rate = _valuation_rate(base_year_data, profile, params.apikey)
     wacc_calc, total_erp, wacc_details = calculate_wacc(
-        base_year_data, profile, params.apikey, verbose=False
+        base_year_data, profile, params.apikey, verbose=False, forex_rate=forex_rate
     )
 
     # Use provided or calculated values
@@ -272,36 +287,10 @@ def run_dcf(params: DCFParams):
         base_year_data, valuation_params, financial_data, share_info, profile
     )
 
-    # Forex rate
-    forex_rate = None
     reported_currency = results.get("reported_currency", "")
     stock_currency = profile.get("currency", "USD")
-    if reported_currency and stock_currency and reported_currency != stock_currency:
-        try:
-            if params.apikey:
-                forex_data = fetch_forex_data(params.apikey)
-                forex_key = f"{stock_currency}/{reported_currency}"
-                rate = forex_data.get(forex_key)
-                if rate and rate != 0:
-                    forex_rate = 1.0 / rate
-                else:
-                    reverse_key = f"{reported_currency}/{stock_currency}"
-                    reverse_rate = forex_data.get(reverse_key)
-                    if reverse_rate and reverse_rate != 0:
-                        forex_rate = reverse_rate
-
-            if forex_rate is None:
-                from modeling.yfinance_data import fetch_forex_yfinance
-                forex_rate = fetch_forex_yfinance(reported_currency, stock_currency)
-
-            if forex_rate is None:
-                from modeling.data import fetch_forex_akshare
-                forex_rate = fetch_forex_akshare(reported_currency, stock_currency)
-        except Exception as e:
-            logger.debug("Forex lookup failed: %s", e)
-        if not forex_rate or not np.isfinite(forex_rate) or forex_rate <= 0:
-            # Never label an unconverted intrinsic value with the trading currency.
-            raise HTTPException(status_code=503, detail="Exchange rate unavailable")
+    if reported_currency and reported_currency != stock_currency and not forex_rate:
+        raise HTTPException(status_code=503, detail="Exchange rate unavailable")
 
     # Sensitivity
     sens_table = sensitivity_analysis(
@@ -339,6 +328,7 @@ def run_dcf(params: DCFParams):
     return _safe_json({
         "ticker": normalized,
         "company_name": profile.get("companyName", ""),
+        "freshness": financial_data.get("_freshness_info"),
         "dcf_price": dcf_price,
         "dcf_price_converted": dcf_price_converted,
         "market_price": market_price,
@@ -420,31 +410,9 @@ def get_buffett_valuation(
     summary_df = financial_data["summary"]
     outstanding_shares = share_info.get("outstandingShares", 0) or 0
 
-    # Forex rate for currency conversion
-    forex_rate = None
-    reported_currency = summary_df.loc["Reported Currency"].iloc[0] if "Reported Currency" in summary_df.index else "USD"
+    reported_currency = summary_df.iloc[:, 0].get("Reported Currency", "USD")
     stock_currency = profile.get("currency", "USD")
-    if reported_currency and stock_currency and reported_currency != stock_currency:
-        try:
-            if apikey:
-                forex_data = fetch_forex_data(apikey)
-                forex_key = f"{stock_currency}/{reported_currency}"
-                rate = forex_data.get(forex_key)
-                if rate and rate != 0:
-                    forex_rate = 1.0 / rate
-                else:
-                    reverse_key = f"{reported_currency}/{stock_currency}"
-                    reverse_rate = forex_data.get(reverse_key)
-                    if reverse_rate and reverse_rate != 0:
-                        forex_rate = reverse_rate
-            if forex_rate is None:
-                from modeling.yfinance_data import fetch_forex_yfinance
-                forex_rate = fetch_forex_yfinance(reported_currency, stock_currency)
-            if forex_rate is None:
-                from modeling.data import fetch_forex_akshare
-                forex_rate = fetch_forex_akshare(reported_currency, stock_currency)
-        except Exception as e:
-            logger.debug("forex fetch failed for buffett: %s", e)
+    forex_rate = _valuation_rate(summary_df.iloc[:, 0], profile, apikey)
 
     result = _buffett_to_json(summary_df, profile, outstanding_shares, forex_rate)
     result["forex_rate"] = forex_rate
@@ -452,7 +420,7 @@ def get_buffett_valuation(
     result["stock_currency"] = stock_currency
     result["market_price"] = profile.get("price")
 
-    cache_put(ck, result, ttl=3600)
+    cache_put(ck, result, ttl=300 if ticker.upper().endswith(".HK") else 3600)
     return result
 
 
@@ -581,6 +549,7 @@ def get_dcf_defaults(
 
     return _safe_json({
         "suggested": suggested,
+        "freshness": financial_data.get("_freshness_info"),
         "history": {
             "revenue_growth": rev_growth,
             "ebit_margin": ebit_margin,

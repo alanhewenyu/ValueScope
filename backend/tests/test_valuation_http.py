@@ -51,6 +51,7 @@ def test_browser_dcf_route(client, monkeypatch):
     from modeling import yfinance_data
     monkeypatch.setattr(yfinance_data, "fetch_forex_yfinance", lambda *a: None)
     monkeypatch.setattr(data, "fetch_forex_akshare", lambda *a: None)
+    monkeypatch.setattr(valuation, "conversion", lambda *a: None)
     profile["currency"] = "HKD"
     assert client.post(url, json=payload).status_code == 503
     profile["currency"] = "CNY"
@@ -98,7 +99,9 @@ def test_hk_fallback_and_cache(monkeypatch, available):
 
     def fetch(*args, hk_use_akshare=None):
         calls.append(hk_use_akshare)
-        return {"rows": 5} if available and hk_use_akshare else None
+        row = {"Date": "2025-12-31", "Period": "FY", "Reported Currency": "HKD",
+               "Revenue": 5, "EBIT": 1, "Net Income": 0, "Invested Capital": 7}
+        return {"summary": pd.DataFrame({"2025": row})} if available and hk_use_akshare else None
 
     monkeypatch.setattr(data_cache, "_cache", {})
     monkeypatch.setattr(data, "_is_cloud_mode", lambda: False)
@@ -109,15 +112,18 @@ def test_hk_fallback_and_cache(monkeypatch, available):
     for _ in range(2):
         result = data_cache.get_historical_financials("0700.HK", "annual", "", 5)
         assert bool(result) == available
-    assert calls == [None, True]
+    assert sorted(calls) == [False, True]
     assert disk["ttl"] == (data_cache._DISK_FIN_TTL if available else 300)
 
 
 def test_hk_profit_uses_attributable_earnings(monkeypatch):
     rows = pd.DataFrame([
-        [date, kind, "004025002", "股东应占溢利", value]
+        [date, kind, code, label, amount]
         for date, kind, value in [("2026-09-30", "003", 8), ("2025-12-31", "001", -5),
                                   ("2025-09-30", "003", 3)]
+        for code, label, amount in [("004025002", "股东应占溢利", value),
+                                    (akshare_hk_data._IS_CODES["revenue"], "收入", 100),
+                                    (akshare_hk_data._IS_CODES["operating"], "营业利润", 20)]
     ], columns=["REPORT_DATE", "DATE_TYPE_CODE", "STD_ITEM_CODE", "STD_ITEM_NAME", "AMOUNT"])
     monkeypatch.setattr(akshare_hk_data, "hk_report", lambda *a: rows)
     monkeypatch.setattr(akshare_hk_data, "_detect_hk_currency", lambda *a: "CNY")

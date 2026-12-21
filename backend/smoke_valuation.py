@@ -31,8 +31,10 @@ def check(base, ticker, key=""):
                       revenue_invested_capital_ratio_2=2, revenue_invested_capital_ratio_3=2,
                       wacc=8, tax_rate=25)
     else:
-        inputs = api(f"valuation/dcf-defaults/{ticker}")["suggested"]
-        if not api(f"stock/financials/{ticker}")["summary"]["columns"]:
+        defaults = api(f"valuation/dcf-defaults/{ticker}")
+        inputs = defaults["suggested"]
+        financials = api(f"stock/financials/{ticker}")
+        if not financials["summary"]["columns"]:
             raise ValueError("missing financials")
         if not api(f"analysis/scores/{ticker}")["dimensions"]:
             raise ValueError("missing scores")
@@ -43,7 +45,25 @@ def check(base, ticker, key=""):
         if not api(f"valuation/buffett/{ticker}").get("available"):
             raise ValueError("Buffett estimate unavailable")
 
-    result = api("valuation/dcf", dict(inputs, ticker=ticker))
+    timings = []
+    for _ in range(2):
+        click = monotonic()
+        result = api("valuation/dcf", dict(inputs, ticker=ticker))
+        timings.append(monotonic() - click)
+        if key or timings[-1] <= 5:
+            break
+    period = ""
+    if not key and ticker.endswith(".HK"):
+        summary = financials["summary"]
+        period = str(summary["data"][summary["index"].index("Date")][0])[:10]
+        for payload in (financials, defaults, result):
+            info = payload.get("freshness") or {}
+            if not period or info.get("as_of") != period or info.get("is_stale") or info.get("retained"):
+                raise ValueError("missing, stale or inconsistent report")
+            if payload.get("ttm_end_date") and payload["ttm_end_date"] != period:
+                raise ValueError("TTM date mismatch")
+        if ticker == "0700.HK" and period < "2026-09-30":
+            raise ValueError("Tencent report regressed")
     if result["ticker"].upper() != ticker or not result["forecast_table"]:
         raise ValueError("incomplete valuation")
     if not math.isfinite(result["dcf_price_converted"]) or not (result["market_price"] > 0):
@@ -52,7 +72,9 @@ def check(base, ticker, key=""):
         raise ValueError("missing FX rate")
     if not result["sensitivity"]["growth_margin"]["table"] or not result["sensitivity"]["wacc"]["results"]:
         raise ValueError("missing sensitivity analysis")
-    print(f"PASS {ticker} {monotonic()-started:.1f}s", flush=True)
+    if len(timings) == 2 and min(timings) > 5:
+        raise ValueError(f"slow DCF twice ({timings[0]:.1f}s, {timings[1]:.1f}s)")
+    print(f"PASS {ticker} total={monotonic()-started:.1f}s dcf={timings[-1]:.1f}s {period}", flush=True)
 
 
 def main():

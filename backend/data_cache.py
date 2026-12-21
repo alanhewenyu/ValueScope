@@ -125,6 +125,7 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
     """
     from modeling.data import is_hk_stock
     hk_annual = period == "annual" and is_hk_stock(ticker)
+    disk_key = f"fin:{ticker}:{period}" + (":reports-v2" if hk_annual else "")
     # The old six-hour miss could outlive a provider outage or this rollout.
     miss_ttl = 300 if hk_annual else _NEG_TTL
     cache_key = f"{ticker}:{period}"
@@ -160,14 +161,14 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
             return hit[0]
 
         # Warm layer: disk cache survives restarts and covers cold tickers
-        disk = persistent_cache.get(f"fin:{cache_key}")
-        if disk is not None:
+        disk = persistent_cache.get(disk_key)
+        if disk is not None and (not hk_annual or disk.get("_recheck_at", 0) > time.time()):
             _cache[cache_key] = (time.monotonic(), copy.deepcopy(disk))
             _evict_if_needed()
             return disk
 
         # Negative disk cache: recent failed fetch — don't hammer the source
-        if persistent_cache.get(f"finneg:{neg_key}") is not None:
+        if disk is None and persistent_cache.get(f"finneg:{neg_key}") is not None:
             _cache[neg_key] = (time.monotonic(), _NO_DATA)
             _evict_if_needed()
             return None
@@ -178,16 +179,13 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
         # Bound concurrent real fetches (freshness check also hits akshare) so
         # a burst of slow A-share fetches can't saturate the thread pool.
         with fetch_slot():
-            data = _raw(ticker, period, apikey, historical_periods)
-            if data is None and hk_annual:
-                # Retry the complete set, never mix fiscal periods across feeds.
-                from modeling.data import _is_cloud_mode
-                alternate = not _is_cloud_mode()
-                logger.warning("Retrying %s annual statements via %s", ticker,
-                               "AKShare" if alternate else "yfinance")
-                data = _raw(ticker, period, apikey, historical_periods,
-                            hk_use_akshare=alternate)
-            if data is not None and period == "annual":
+            if hk_annual:
+                from functools import partial
+                from backend.hk_reports import latest
+                data = latest(partial(_raw, ticker, period, apikey, historical_periods), ticker, disk)
+            else:
+                data = _raw(ticker, period, apikey, historical_periods)
+            if data is not None and period == "annual" and not hk_annual:
                 try:
                     from modeling.freshness import check_data_freshness
                     data, freshness_info = check_data_freshness(ticker, data, apikey)
@@ -198,7 +196,9 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
         if data is not None:
             _cache[cache_key] = (time.monotonic(), copy.deepcopy(data))
             _evict_if_needed()
-            persistent_cache.put(f"fin:{cache_key}", data, _DISK_FIN_TTL)
+            # Retained copies must expire on the original deadline even during an outage.
+            if data is not disk:
+                persistent_cache.put(disk_key, data, _DISK_FIN_TTL)
         else:
             # Remember the failure so the other endpoints serving this page
             # visit (and the crawler's next sweep) don't repeat the fetch.

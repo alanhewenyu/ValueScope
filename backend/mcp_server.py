@@ -33,6 +33,7 @@ from backend.routers.valuation import (
     DCFParams,
     HISTORICAL_DATA_PERIODS_ANNUAL,
     _ensure_profile_complete,
+    _valuation_rate,
     _normalize_ticker,
     calculate_wacc,
     cached_get_profile,
@@ -484,7 +485,8 @@ def _build_analysis_context(ticker: str, apikey: str) -> dict:
     base_year_data["Average Tax Rate"] = financial_data["average_tax_rate"]
 
     wacc_calc, _total_erp, _details = calculate_wacc(
-        base_year_data, profile, apikey, verbose=False
+        base_year_data, profile, apikey, verbose=False,
+        forex_rate=_valuation_rate(base_year_data, profile, apikey)
     )
 
     ttm_quarter = financial_data.get("ttm_latest_quarter", "")
@@ -762,6 +764,7 @@ def _analysis_payload(ticker: str, apikey: str, defaults: dict | None,
         "engine_computed": ctx["engine_computed"],
         "parameter_history": history,
         "historical_defaults": (defaults or {}).get("suggested"),
+        "freshness": (defaults or {}).get("freshness"),
         "fmp_trial_note": trial_note,
         "parameter_analysis_guide": ctx["guide"],
         "next_step": (

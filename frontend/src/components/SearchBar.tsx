@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import { trackEvent } from "@/lib/gtag";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Search, Loader2 } from "lucide-react";
 import { searchStocks, type SearchResult } from "@/lib/api";
@@ -139,6 +140,10 @@ export default function SearchBar({ size = "md", className = "" }: SearchBarProp
     setShowDropdown(false);
     setLoading(false);
     setQuery(symbol);
+    if (size === "lg") {
+      const market = /[.]HK$/i.test(symbol) ? "HK" : /[.](SS|SZ|BJ)$/i.test(symbol) ? "CN" : /[.]T$/i.test(symbol) ? "JP" : "other";
+      trackEvent("home_search_submit", { market });
+    }
     router.push(`/stock/${encodeURIComponent(symbol)}${size === "lg" ? "/dcf" : ""}`);
   };
 

@@ -483,7 +483,7 @@ def get_financials(
     }
     # Shorter cache when using akshare supplement (check for API catch-up more often)
     ttl = 3600 if freshness_info.get("data_source", "api") == "api" else 600
-    cache_put(ck, result, ttl=ttl)
+    cache_put(ck, result, ttl=300 if ticker.upper().endswith(".HK") else ttl)
     return result
 
 

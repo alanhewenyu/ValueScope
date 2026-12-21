@@ -1,5 +1,7 @@
 "use client";
 
+import ReportSource from "@/components/stock/ReportSource";
+
 import { useState, memo, useMemo } from "react";
 import {
   ResponsiveContainer,
@@ -782,6 +784,7 @@ export default function OverviewTab({
       {financials && (
         <div className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-6">
           {/* Freshness indicator */}
+          <ReportSource info={freshness} locale={locale} />
           {freshness?.is_stale && freshness.data_source === "api" && (
             <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
               <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400">
@@ -794,7 +797,7 @@ export default function OverviewTab({
               </span>
             </div>
           )}
-          {freshness?.is_stale && freshness.data_source !== "api" && (
+          {freshness?.is_stale && !freshness.as_of && freshness.data_source !== "api" && (
             <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
               <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400">
                 {locale === "zh" ? "已补充最新数据" : "Supplemented"}
@@ -812,7 +815,7 @@ export default function OverviewTab({
             index={financials.formatted_summary.index}
             data={financials.formatted_summary.data}
           />
-          {financials.ttm_note && (
+          {financials.ttm_note && !freshness?.annual_cashflow && (
             <p className="text-xs text-gray-400 mt-3">
               {financials.ttm_note}
             </p>

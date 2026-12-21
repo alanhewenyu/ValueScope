@@ -167,12 +167,18 @@ export interface FinancialData {
 }
 
 export interface FreshnessInfo {
+  as_of?: string;
+  compared?: boolean;
+  retained?: boolean;
+  annual_cashflow?: boolean;
+  missing_fixed_capex?: boolean;
   is_stale: boolean;
-  expected_period?: string;
+  expected_period?: string | null;
   data_source: string;
 }
 
 export interface DCFResult {
+  freshness?: FreshnessInfo | null;
   ticker: string;
   company_name: string;
   dcf_price: number;
@@ -313,6 +319,7 @@ export interface HistoryMetric {
 }
 
 export interface DCFDefaults {
+  freshness?: FreshnessInfo | null;
   suggested: {
     revenue_growth_1: number;
     revenue_growth_2: number;

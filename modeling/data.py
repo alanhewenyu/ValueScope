@@ -4,6 +4,7 @@ import os, re, json, time, traceback
 import pandas as pd
 from . import style as S
 from .constants import CHINA_DEFAULT_BETA
+from .cn_reports import reports as _cn_reports
 
 # Lazy-loaded: akshare is only needed for A-shares and takes ~1s to import
 ak = None
@@ -238,7 +239,7 @@ def fetch_forex_data(apikey):
         return {}
 
 
-_forex_akshare_cache = {}   # module-level cache: frozenset → rate
+_forex_akshare_cache = {}   # pair -> (monotonic timestamp, rate)
 
 def fetch_forex_akshare(from_currency, to_currency):
     """Fetch CNY↔HKD exchange rate from Shanghai Stock Exchange (沪港通结算汇率).
@@ -255,8 +256,9 @@ def fetch_forex_akshare(from_currency, to_currency):
     if pair != frozenset(['CNY', 'HKD']):
         return None
     cache_key = (from_c, to_c)
-    if cache_key in _forex_akshare_cache:
-        return _forex_akshare_cache[cache_key]
+    cached = _forex_akshare_cache.get(cache_key)
+    if cached and time.monotonic() - cached[0] < 1800:
+        return cached[1]
     try:
         df = _get_ak().stock_sgt_settlement_exchange_rate_sse()
         if df is None or df.empty:
@@ -266,9 +268,12 @@ def fetch_forex_akshare(from_currency, to_currency):
         sell = float(latest['卖出结算汇兑比率'])
         cny_per_hkd = (buy + sell) / 2  # 1 HKD = ? CNY
         # Cache both directions
-        _forex_akshare_cache[('CNY', 'HKD')] = round(1.0 / cny_per_hkd, 4)
-        _forex_akshare_cache[('HKD', 'CNY')] = round(cny_per_hkd, 4)
-        return _forex_akshare_cache[cache_key]
+        if not 0 < cny_per_hkd < float('inf'):
+            return None
+        now = time.monotonic()
+        _forex_akshare_cache[('CNY', 'HKD')] = (now, round(1.0 / cny_per_hkd, 4))
+        _forex_akshare_cache[('HKD', 'CNY')] = (now, round(cny_per_hkd, 4))
+        return _forex_akshare_cache[cache_key][1]
     except Exception:
         return None
 
@@ -679,7 +684,8 @@ def fetch_akshare_income_statement(ticker, period='annual', historical_periods=5
 
     full_cumulative_df = None
     if period == 'annual':
-        full_cumulative_df = _get_ak().stock_profit_sheet_by_report_em(symbol=ak_symbol)
+        full_cumulative_df = _cn_reports(ak_symbol, 'lrb', period, historical_periods,
+                                    _get_ak().stock_profit_sheet_by_report_em)
         df = full_cumulative_df[full_cumulative_df['REPORT_TYPE'] == '年报'].copy()
     else:
         df = _get_ak().stock_profit_sheet_by_quarterly_em(symbol=ak_symbol)
@@ -780,7 +786,8 @@ def fetch_akshare_balance_sheet(ticker, period='annual', historical_periods=5):
     ak_symbol = _ticker_to_ak_symbol(ticker)
     print(S.info(f"Fetching balance sheet from akshare for {ak_symbol}..."))
 
-    df = _get_ak().stock_balance_sheet_by_report_em(symbol=ak_symbol)
+    df = _cn_reports(ak_symbol, 'zcfzb', period, historical_periods,
+                                    _get_ak().stock_balance_sheet_by_report_em)
     full_df = df.copy()  # Keep unfiltered for TTM quarterly lookups
     if period == 'annual':
         months = pd.to_datetime(df['REPORT_DATE']).dt.month
@@ -840,7 +847,8 @@ def fetch_akshare_cashflow(ticker, period='annual', historical_periods=5):
     ak_symbol = _ticker_to_ak_symbol(ticker)
     print(S.info(f"Fetching cash flow statement from akshare for {ak_symbol}..."))
 
-    full_cumulative_df = _get_ak().stock_cash_flow_sheet_by_report_em(symbol=ak_symbol)
+    full_cumulative_df = _cn_reports(ak_symbol, 'xjllb', period, historical_periods,
+                                    _get_ak().stock_cash_flow_sheet_by_report_em)
     if period == 'annual':
         months = pd.to_datetime(full_cumulative_df['REPORT_DATE']).dt.month
         df = full_cumulative_df[months == 12].copy()
@@ -1665,6 +1673,8 @@ def get_historical_financials(ticker, period='annual', apikey='', historical_per
                         print(S.info(f"Computing TTM from akshare for {ticker}..."))
                         ttm_income = _compute_hk_ttm_income(ticker, _full_income_df)
                         ttm_cf = _compute_hk_ttm_cashflow(ticker, _full_cf_df)
+                        if ttm_income and ttm_cf and ttm_cf['_latest_date'] != ttm_income['_latest_date']:
+                            ttm_cf = None
 
                         # Check if TTM skipped due to insufficient data (not because latest IS FY)
                         if ttm_income is None and _full_income_df is not None:
@@ -2224,6 +2234,20 @@ def get_historical_financials(ticker, period='annual', apikey='', historical_per
             'ttm_end_date': _ttm_end_date,
             'fy_end_month': _fy_end_month,
         }
+
+        if is_hk_stock(ticker) and _hk_use_akshare and period == 'annual':
+            as_of = str(summary_df.loc['Date'].iloc[0])[:10]
+            bs_dates = set(_full_bs_df['REPORT_DATE'].astype(str).str[:10])
+            result['_hk_incomplete'] = as_of not in bs_dates
+            result['_hk_latest_seen'] = max(_full_income_df['REPORT_DATE'].astype(str).str[:10], default=as_of)
+            if ttm_note and 'annual data' in ttm_note and _full_cf_df is not None:
+                from .akshare_hk_data import _get_fy_dates, _CF_CODES
+                last_fy = max(_get_fy_dates(_full_cf_df), default='')
+                fy_rows = _full_cf_df[_full_cf_df['REPORT_DATE'].astype(str).str[:10] == last_fy]
+                codes = set(fy_rows.dropna(subset=['AMOUNT'])['STD_ITEM_CODE'].astype(str))
+                result['_hk_missing_fixed_capex'] = _CF_CODES['capex_fixed'] not in codes
+        if is_hk_stock(ticker) and period == 'annual':
+            result['_hk_annual_cashflow'] = bool(_need_ttm and ttm_note and 'annual data' in ttm_note)
 
         # For A-shares and HK stocks, include complete raw financial statements for Excel export
         if is_a_share(ticker) or is_hk_stock(ticker):

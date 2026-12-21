@@ -1,5 +1,7 @@
 "use client";
 
+import ReportSource from "@/components/stock/ReportSource";
+
 import { useEffect, useState, useRef, useCallback, memo } from "react";
 import dynamic from "next/dynamic";
 import { Loader2 } from "lucide-react";
@@ -251,6 +253,27 @@ export default function StockPageClient({
 
   // Skeleton placeholder while data loads
   const showSkeleton = !profile && !error && initialLoading;
+
+  // Prefetching on Overview must not count as opening the DCF form.
+  const lastLoadEvent = useRef("");
+  const openedAt = useRef(0);
+  useEffect(() => {
+    openedAt.current = activeTab === "dcf" ? performance.now() : 0;
+  }, [activeTab, ticker, defaultsAttempt]);
+
+  useEffect(() => {
+    if (activeTab !== "dcf" || showSkeleton || !ready) return;
+    const failed = !!error || prefetchedDefaults === null;
+    if (!failed && (!prefetchedDefaults || waccPending)) return;
+    const event = failed ? "dcf_load_error" : "dcf_ready";
+    const id = [ticker, defaultsAttempt, event].join(":");
+    if (lastLoadEvent.current === id) return;
+    lastLoadEvent.current = id;
+    trackEvent(event, {
+      attempt: defaultsAttempt + 1,
+      duration_ms: Math.round(performance.now() - openedAt.current),
+    });
+  }, [activeTab, showSkeleton, ready, error, prefetchedDefaults, waccPending, ticker, defaultsAttempt]);
 
   if (error) {
     const isBackendDown = error === "__backend_down__";
@@ -656,6 +679,7 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
   const executeDCF = useCallback(async (shouldScroll: boolean) => {
     if (autoRunTimer.current) clearTimeout(autoRunTimer.current);
     const id = ++requestId.current;
+    const startedAt = performance.now();
     if (shouldScroll) trackEvent("dcf_start", { ticker });
     setSavedId(null);
     setSavedDate("");
@@ -680,7 +704,7 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
     try {
       const data = await runDCF(params);
       if (id !== requestId.current) return;
-      if (shouldScroll) trackEvent("dcf_success", { ticker });
+      if (shouldScroll) trackEvent("dcf_success", { ticker, duration_ms: Math.round(performance.now() - startedAt) });
       setResult(data);
       // Only the first manual run counts as a conversion — the debounced
       // auto-rerun on every slider change would flood GA otherwise
@@ -691,7 +715,7 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
       }
     } catch (err: unknown) {
       if (id !== requestId.current) return;
-      if (shouldScroll) trackEvent("dcf_error", { ticker, status: err instanceof ApiError ? err.status : 0 });
+      if (shouldScroll) trackEvent("dcf_error", { ticker, duration_ms: Math.round(performance.now() - startedAt), status: err instanceof ApiError ? err.status : 0 });
       hasRunOnce.current = false;
       setResult(null);
       setError(err instanceof ApiError && err.code === "validation"
@@ -1028,6 +1052,8 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
             </span>
           )}
         </p>
+
+        <ReportSource info={result?.freshness ?? defaults.freshness} locale={locale} />
 
         {/* AI error */}
         {aiError && (
