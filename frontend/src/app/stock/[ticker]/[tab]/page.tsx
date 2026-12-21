@@ -62,6 +62,9 @@ export default async function StockTabPage({ params }: { params: Params }) {
   if (!(tab in TAB_META)) notFound();
   const decoded = decodeURIComponent(ticker);
 
+  // Show the DCF progress panel immediately, even on a cold upstream cache.
+  // Overview remains server-rendered at its canonical URL.
+  if (tab === "dcf") return <StockPageClient ticker={decoded} initialTab="dcf" />;
   const { profile, financials } = await prefetchStockData(decoded);
 
   return (

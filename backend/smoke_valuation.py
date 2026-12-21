@@ -5,8 +5,9 @@ also check AAPL and 6758.T. Never include credentials in logs or query strings.
 """
 import math
 import os
+import re
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import requests
@@ -16,10 +17,18 @@ def check(base, ticker, key=""):
     started = monotonic()
 
     def api(path, body=None):
+        before = monotonic()
         response = requests.request(
             "POST" if body else "GET", f"{base}/api/{path}", json=body,
             timeout=(8, 100), allow_redirects=False,
         )
+        if body or monotonic() - before > 5:
+            timings_header = response.headers.get("Server-Timing", "")
+            phases = re.findall(r"(?:^|, *)(([a-z_]+);dur=[0-9.]+)", timings_header)
+            allowed = {"app", "total", "financials", "profile", "shares", "fx", "wacc",
+                       "forecast", "grid", "wacc_grid", "reverse"}
+            stages = " ".join(item for item, name in phases if name in allowed)
+            print(f"{ticker} {path} HTTP {response.status_code} {monotonic()-before:.2f}s {stages}", flush=True)
         if response.status_code != 200:
             raise ValueError(f"{path} HTTP {response.status_code}")
         return response.json()
@@ -46,7 +55,9 @@ def check(base, ticker, key=""):
             raise ValueError("Buffett estimate unavailable")
 
     timings = []
-    for _ in range(2):
+    for attempt in range(2):
+        if attempt:
+            sleep(8)
         click = monotonic()
         result = api("valuation/dcf", dict(inputs, ticker=ticker))
         timings.append(monotonic() - click)

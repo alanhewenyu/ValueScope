@@ -59,6 +59,7 @@ def _prewarm_imports():
         import akshare  # noqa: F401
         import pandas  # noqa: F401
         import openpyxl  # noqa: F401
+        from scipy.optimize import brentq  # noqa: F401 — first reverse DCF
     except ImportError:
         pass
 threading.Thread(target=_prewarm_imports, daemon=True).start()
@@ -123,7 +124,14 @@ async def _lifespan(app: FastAPI):
     )
     # MCP streamable-HTTP transport needs its session manager running
     async with valuescope_mcp.session_manager.run():
-        yield
+        stop = threading.Event()
+        if os.getenv("WARM_DCF_EXAMPLES", "1" if os.getenv("RAILWAY_ENVIRONMENT") else "0") == "1":
+            threading.Thread(target=valuation.warm_examples, args=(stop,),
+                             name="dcf-examples", daemon=True).start()
+        try:
+            yield
+        finally:
+            stop.set()
 
 
 app = FastAPI(
@@ -192,6 +200,8 @@ async def log_requests(request: Request, call_next):
     logger.log(level, "%s %s %d %.0fms client=%s",
                request.method, path, response.status_code, elapsed,
                request.headers.get("x-forwarded-for", request.client.host if request.client else "-"))
+    if path == "/api/valuation/dcf" and request.method == "POST":
+        response.headers.append("Server-Timing", f"app;dur={elapsed:.2f}")
     # Add Cache-Control for successful GET requests
     if request.method == "GET" and response.status_code == 200:
         for prefix, max_age in _CACHE_RULES:

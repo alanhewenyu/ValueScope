@@ -1,7 +1,7 @@
 # Copyright (c) 2025-2026 Alan He. Licensed under AGPL-3.0. See LICENSE.
 """DCF Valuation API endpoints."""
 
-from fastapi import APIRouter, HTTPException, Query, Request, Depends
+from fastapi import APIRouter, HTTPException, Query, Request, Response, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional
@@ -175,6 +175,19 @@ def get_wacc(
     return result
 
 
+def warm_examples(stop):
+    """Once per production worker. Same public caches and fetch limits as a visitor."""
+    for symbol in ("0700.HK", "600519.SS", "300750.SZ"):
+        if stop.wait(2):
+            break
+        try:
+            # WACC loads the profile, statements and any necessary public FX.
+            # No DCF POST, analytics event, user API key or paid AI request.
+            get_wacc(symbol, apikey="")
+        except Exception as exc:
+            logger.info("Skipping warm-up of %s (%s)", symbol, type(exc).__name__)
+
+
 def _growth_margin_payload(sens_table):
     """The growth × margin sensitivity as JSON: table[i][j] is the value at
     growth_rates[i] (Years 2-5 revenue growth) and margins[j] (EBIT margin),
@@ -189,11 +202,21 @@ def _growth_margin_payload(sens_table):
 
 
 @router.post("/dcf")
-def run_dcf(params: DCFParams):
+def run_dcf(params: DCFParams, response: Response = None):
     """Run DCF valuation with given parameters.
 
     Returns: DCF results, sensitivity tables, and verdict.
     """
+    started = time.perf_counter()
+    timings = {}
+
+    def timed(phase, fn, *args, **kwargs):
+        before = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            timings[phase] = (time.perf_counter() - before) * 1000
+
     is_valid, err = validate_ticker(params.ticker)
     if not is_valid:
         raise HTTPException(status_code=400, detail=err)
@@ -202,8 +225,8 @@ def run_dcf(params: DCFParams):
 
     # Fetch all needed data in parallel (both independently cached)
     with ThreadPoolExecutor(max_workers=2) as ex:
-        fut_fin = ex.submit(get_historical_financials, normalized, "annual", params.apikey, HISTORICAL_DATA_PERIODS_ANNUAL)
-        fut_prof = ex.submit(cached_get_profile, normalized, params.apikey)
+        fut_fin = ex.submit(timed, "financials", get_historical_financials, normalized, "annual", params.apikey, HISTORICAL_DATA_PERIODS_ANNUAL)
+        fut_prof = ex.submit(timed, "profile", cached_get_profile, normalized, params.apikey)
         financial_data = fut_fin.result()
         profile = fut_prof.result()
 
@@ -212,7 +235,7 @@ def run_dcf(params: DCFParams):
 
     profile = _ensure_profile_complete(profile, financial_data, normalized)
 
-    share_info = get_company_share_float(normalized, params.apikey, company_profile=profile)
+    share_info = timed("shares", get_company_share_float, normalized, params.apikey, company_profile=profile)
     shares = share_info.get("outstandingShares") or 0
     if not np.isfinite(shares) or shares <= 0:
         raise HTTPException(status_code=503, detail="Outstanding share count unavailable")
@@ -249,8 +272,8 @@ def run_dcf(params: DCFParams):
 
     # WACC
     risk_free_rate = get_risk_free_rate(profile.get("country", "United States"))
-    forex_rate = _valuation_rate(base_year_data, profile, params.apikey)
-    wacc_calc, total_erp, wacc_details = calculate_wacc(
+    forex_rate = timed("fx", _valuation_rate, base_year_data, profile, params.apikey)
+    wacc_calc, total_erp, wacc_details = timed("wacc", calculate_wacc,
         base_year_data, profile, params.apikey, verbose=False, forex_rate=forex_rate
     )
 
@@ -283,7 +306,7 @@ def run_dcf(params: DCFParams):
     )
 
     # Run DCF
-    results = calculate_dcf(
+    results = timed("forecast", calculate_dcf,
         base_year_data, valuation_params, financial_data, share_info, profile
     )
 
@@ -293,10 +316,10 @@ def run_dcf(params: DCFParams):
         raise HTTPException(status_code=503, detail="Exchange rate unavailable")
 
     # Sensitivity
-    sens_table = sensitivity_analysis(
+    sens_table = timed("grid", sensitivity_analysis,
         base_year_data, valuation_params, financial_data, share_info, profile
     )
-    wacc_results, wacc_base = wacc_sensitivity_analysis(
+    wacc_results, wacc_base = timed("wacc_grid", wacc_sensitivity_analysis,
         base_year_data, valuation_params, financial_data, share_info, profile
     )
 
@@ -305,7 +328,7 @@ def run_dcf(params: DCFParams):
     reverse_dcf_result = None
     if market_price and market_price > 0:
         try:
-            reverse_dcf_result = reverse_dcf(
+            reverse_dcf_result = timed("reverse", reverse_dcf,
                 base_year_data, valuation_params, financial_data, share_info, profile,
                 market_price, forex_rate
             )
@@ -325,7 +348,7 @@ def run_dcf(params: DCFParams):
     else:
         diff_pct = 0
 
-    return _safe_json({
+    payload = _safe_json({
         "ticker": normalized,
         "company_name": profile.get("companyName", ""),
         "freshness": financial_data.get("_freshness_info"),
@@ -376,6 +399,15 @@ def run_dcf(params: DCFParams):
             forex_rate
         ),
     })
+
+    # The two upstream reads overlap. Total is wall time, not the sum of spans.
+    timings["total"] = (time.perf_counter() - started) * 1000
+    metrics = ", ".join(f"{key};dur={ms:.2f}" for key, ms in timings.items())
+    if response is not None:
+        response.headers["Server-Timing"] = metrics
+    if timings["total"] > 5000:
+        logger.warning("Slow DCF %s %s", normalized, metrics)
+    return payload
 
 
 @router.get("/buffett/{ticker}")

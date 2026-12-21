@@ -1,5 +1,6 @@
 "use client";
 
+import DCFProgress from "@/components/stock/DCFProgress";
 import ReportSource from "@/components/stock/ReportSource";
 
 import { useEffect, useState, useRef, useCallback, memo } from "react";
@@ -140,6 +141,14 @@ export default function StockPageClient({
   const [prefetchedDefaults, setPrefetchedDefaults] = useState<DCFDefaults | null>();
   const [defaultsAttempt, setDefaultsAttempt] = useState(0);
   const [waccPending, setWaccPending] = useState(true);
+  const [allowManualRate, setAllowManualRate] = useState(false);
+  const missingRate = !waccPending && !(wacc && wacc.wacc > 0.001) && !allowManualRate;
+  function retryInputs() {
+    setPrefetchedDefaults(undefined);
+    setWaccPending(true);
+    setAllowManualRate(false);
+    setDefaultsAttempt(n => n + 1);
+  }
   const [source, setSource] = useState({ ticker, fmpApiKey });
 
   // Reset synchronously on a new stock or credential to avoid displaying the
@@ -153,12 +162,23 @@ export default function StockPageClient({
     setPrefetchedDefaults(undefined);
     setWacc(null);
     setWaccPending(true);
+    setDefaultsAttempt(0);
+    setAllowManualRate(false);
+    setIndexes([]);
+    setScores(null);
+    setEstimates(null);
+    setRelVal(null);
   }
 
   useEffect(() => {
     if (!ready || !ticker) return;
     let cancelled = false;
-    getDCFDefaults(decodeURIComponent(ticker), fmpApiKey)
+    const symbol = decodeURIComponent(ticker);
+    getWACC(symbol, fmpApiKey)
+      .then((d) => { if (!cancelled) setWacc(d); })
+      .catch(() => { if (!cancelled) setWacc(null); })
+      .finally(() => { if (!cancelled) setWaccPending(false); });
+    getDCFDefaults(symbol, fmpApiKey)
       .then(d => { if (!cancelled) setPrefetchedDefaults(d); })
       .catch(() => { if (!cancelled) setPrefetchedDefaults(null); });
     return () => { cancelled = true; };
@@ -217,7 +237,7 @@ export default function StockPageClient({
         }
       })
       .catch((e) => {
-        if (e instanceof TypeError && /fetch|network/i.test(e.message)) backendDown = true;
+        if (e instanceof TypeError || e instanceof DOMException || (e instanceof ApiError && e.status >= 500)) backendDown = true;
       })
       .finally(() => { profileDone = true; checkDone(); });
 
@@ -225,12 +245,22 @@ export default function StockPageClient({
     getFinancials(decodedTicker, apikey)
       .then((f) => { if (!cancelled) { financialsResult = f; setFinancials(f); } })
       .catch((e) => {
-        if (e instanceof TypeError && /fetch|network/i.test(e.message)) backendDown = true;
+        if (e instanceof TypeError || e instanceof DOMException || (e instanceof ApiError && e.status >= 500)) backendDown = true;
       })
       .finally(() => { financialsDone = true; checkDone(); });
 
-    // Fire ALL secondary requests in parallel (backend has
-    // per-ticker cache locks — only one thread fetches, rest wait for cache)
+    return () => { cancelled = true; };
+  }, [ticker, ready, fmpApiKey, initialProfile, initialFinancials]);
+
+  // Leave network slots available for the form. Scoring and relative
+  // valuation also fetch on demand if a visitor goes straight to those tabs.
+  const needOverview = initialTab !== "dcf" || visitedTabs.has("overview");
+  const needEstimates = needOverview || visitedTabs.has("insights");
+  useEffect(() => {
+    if (!ready || !ticker || !needOverview) return;
+    let cancelled = false;
+    const decodedTicker = decodeURIComponent(ticker);
+    const apikey = fmpApiKey;
     getIndexMembership(decodedTicker, apikey)
       .then((res) => { if (!cancelled) setIndexes(res.indexes || []); })
       .catch(() => { if (!cancelled) setIndexes([]); });
@@ -240,16 +270,17 @@ export default function StockPageClient({
     getRelativeValuation(decodedTicker, apikey, 5)
       .then((d) => { if (!cancelled) setRelVal(d); })
       .catch(() => {});
-    getEstimates(decodedTicker, apikey)
+    return () => { cancelled = true; };
+  }, [ticker, ready, fmpApiKey, needOverview]);
+
+  useEffect(() => {
+    if (!ready || !ticker || !needEstimates) return;
+    let cancelled = false;
+    getEstimates(decodeURIComponent(ticker), fmpApiKey)
       .then((d) => { if (!cancelled) setEstimates(d); })
       .catch(() => {});
-    getWACC(decodedTicker, apikey)
-      .then((d) => { if (!cancelled) setWacc(d); })
-      .catch(() => { if (!cancelled) setWacc(null); })
-      .finally(() => { if (!cancelled) setWaccPending(false); });
-
     return () => { cancelled = true; };
-  }, [ticker, ready, fmpApiKey, initialProfile, initialFinancials]);
+  }, [ticker, ready, fmpApiKey, needEstimates]);
 
   // Skeleton placeholder while data loads
   const showSkeleton = !profile && !error && initialLoading;
@@ -262,8 +293,8 @@ export default function StockPageClient({
   }, [activeTab, ticker, defaultsAttempt]);
 
   useEffect(() => {
-    if (activeTab !== "dcf" || showSkeleton || !ready) return;
-    const failed = !!error || prefetchedDefaults === null;
+    if (activeTab !== "dcf" || !ready) return;
+    const failed = !!error || prefetchedDefaults === null || missingRate;
     if (!failed && (!prefetchedDefaults || waccPending)) return;
     const event = failed ? "dcf_load_error" : "dcf_ready";
     const id = [ticker, defaultsAttempt, event].join(":");
@@ -273,7 +304,7 @@ export default function StockPageClient({
       attempt: defaultsAttempt + 1,
       duration_ms: Math.round(performance.now() - openedAt.current),
     });
-  }, [activeTab, showSkeleton, ready, error, prefetchedDefaults, waccPending, ticker, defaultsAttempt]);
+  }, [activeTab, missingRate, ready, error, prefetchedDefaults, waccPending, ticker, defaultsAttempt]);
 
   if (error) {
     const isBackendDown = error === "__backend_down__";
@@ -307,8 +338,8 @@ export default function StockPageClient({
                 </p>
                 <p className="text-sm text-gray-400">
                   {locale === "zh"
-                    ? "请确认后端已启动 (uvicorn backend.main:app)"
-                    : "Please make sure the backend is running (uvicorn backend.main:app)"}
+                    ? "暂时无法加载行情和财报，请稍后重试。"
+                    : "Quotes and reports are temporarily unavailable. Please try again."}
                 </p>
               </>
             ) : (
@@ -318,6 +349,11 @@ export default function StockPageClient({
                   {t.errorHelp}
                 </p>
               </>
+            )}
+            {!needsApiKey && (
+              <button className="mt-4 text-sm font-medium text-blue-600 dark:text-blue-400" onClick={() => window.location.reload()}>
+                {locale === "zh" ? "重新加载" : "Retry"}
+              </button>
             )}
           </div>
         </div>
@@ -470,19 +506,25 @@ export default function StockPageClient({
             </div>
             {visitedTabs.has("dcf") && (
               <div hidden={activeTab !== "dcf"}>
-                {prefetchedDefaults && !waccPending ? (
+                {prefetchedDefaults === null || missingRate ? (
+                  <div role="alert" className="rounded-xl border border-amber-300 p-5 text-sm">
+                    <p>{prefetchedDefaults === null
+                      ? (locale === "zh" ? "暂时无法获取估值所需的财报数据。" : "Financial reports are temporarily unavailable.")
+                      : (locale === "zh" ? "暂时无法计算折现率。请重试，或自行填写 WACC。" : "Could not calculate WACC. Retry or enter it manually.")}</p>
+                    <div className="mt-3 flex flex-wrap gap-4 font-medium text-blue-600 dark:text-blue-400">
+                      <button onClick={retryInputs}>{locale === "zh" ? "重新加载" : "Retry"}</button>
+                      {missingRate && prefetchedDefaults && (
+                        <button onClick={() => setAllowManualRate(true)}>
+                          {locale === "zh" ? "手动设置折现率" : "Set WACC manually"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : prefetchedDefaults && !waccPending ? (
                   <DCFTab key={decodedTicker} ticker={decodedTicker} waccData={wacc} financials={financials} profile={profile} defaults={prefetchedDefaults} />
-                ) : prefetchedDefaults !== null ? (
-                  <div role="status" className="flex items-center justify-center gap-2 p-10 text-sm">
-                    <Loader2 className="size-5 animate-spin text-blue-500" />{t.loadingDefaults}
-                  </div>
                 ) : (
-                  <div role="alert" className="rounded-xl border border-amber-300 p-6 text-sm">
-                    {locale === "zh" ? "暂时无法获取估值所需的财务数据，请稍后重试。" : "Financial data for this valuation is unavailable. Please try again."}
-                    <button className="ml-3 font-medium text-blue-600 dark:text-blue-400" onClick={() => { setPrefetchedDefaults(undefined); setDefaultsAttempt(n => n + 1); }}>
-                      {locale === "zh" ? "重新加载" : "Retry"}
-                    </button>
-                  </div>
+                  <DCFProgress key={decodedTicker + defaultsAttempt} ticker={decodedTicker}
+                    reportsReady={!!prefetchedDefaults} rateReady={!waccPending} />
                 )}
               </div>
             )}
@@ -602,6 +644,7 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
   const resultRef = useRef<HTMLDivElement>(null);
   const autoRunTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasRunOnce = useRef(false);
+  const conversionReported = useRef(false);
 
   // Fetch Buffett valuation
   useEffect(() => {
@@ -708,7 +751,10 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
       setResult(data);
       // Only the first manual run counts as a conversion — the debounced
       // auto-rerun on every slider change would flood GA otherwise
-      if (!hasRunOnce.current) trackEvent("run_valuation", { ticker });
+      if (shouldScroll && !conversionReported.current) {
+        trackEvent("run_valuation", { ticker });
+        conversionReported.current = true;
+      }
       hasRunOnce.current = true;
       if (shouldScroll) {
         setTimeout(() => resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
@@ -1298,6 +1344,7 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
           </div>
 
           {error && <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{error}</p>}
+          {loading && <DCFProgress ticker={ticker} calculating />}
           {/* Submit button — shown before first run, or in stacked (full-width) mode for re-run; hidden during AI loading */}
           {(!result || paramsCollapsed) && !aiLoading && (
             <form onSubmit={handleSubmit}>
@@ -1307,7 +1354,7 @@ function DCFTab({ ticker, waccData, financials, profile, defaults }: {
                 className="w-full sm:w-auto px-6 py-2.5 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 rounded-lg transition-colors flex items-center justify-center gap-2 mt-4"
               >
                 {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                {loading ? t.runningDCF : result ? t.rerunDCF : t.runDCF}
+                {loading ? t.runningDCF : error ? (locale === "zh" ? "重试估值" : "Retry valuation") : result ? t.rerunDCF : t.runDCF}
               </button>
             </form>
           )}

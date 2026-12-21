@@ -40,6 +40,9 @@ def test_browser_dcf_route(client, monkeypatch):
     url = "/api/valuation/dcf"
     res = client.post(url, json=payload)
     assert res.status_code == 200, res.text
+    metrics = res.headers["server-timing"]
+    for name in ("financials", "profile", "shares", "fx", "forecast", "grid", "wacc_grid", "reverse", "total"):
+        assert name + ";dur=" in metrics
     out = res.json()
     assert out["ticker"] == payload["ticker"]
     assert math.isfinite(out["dcf_price"]) and out["dcf_price"] > 0
@@ -169,3 +172,55 @@ def test_password_reset_without_sending_mail(client, monkeypatch, tmp_path):
     assert client.post("/api/auth/login", json=credentials).status_code == 401
     credentials["password"] = change["password"]
     assert client.post("/api/auth/login", json=credentials).status_code == 200
+
+
+@pytest.mark.parametrize("growth,margin,convergence,ratio", [(8, 22, 5, 2), (-9, -5, 10, 0), (0, 0, 1, 1)])
+def test_price_only_scenarios_match_full_forecasts(growth, margin, convergence, ratio):
+    from modeling.dcf import calculate_dcf, sensitivity_analysis, wacc_sensitivity_analysis
+
+    base = {"Revenue": 1000, "EBIT": 220, "Invested Capital": 500, "Average Tax Rate": .25,
+            "(-) Cash & Equivalents": 90, "(-) Total Investments": 20, "Outstanding Shares": 1e7,
+            "(+) Total Debt": 40, "Minority Interest": 1, "Reported Currency": "CNY",
+            "Revenue Growth (%)": -4, "Total Reinvestment": 30}
+    params = dict(base_year=2025, forecast_year_1=2026, fy_end_month=3,
+                  revenue_growth_1=growth, revenue_growth_2=6, ebit_margin=margin,
+                  convergence=convergence, revenue_invested_capital_ratio_1=ratio,
+                  revenue_invested_capital_ratio_2=2, revenue_invested_capital_ratio_3=3,
+                  tax_rate=25, wacc=7, ronic=.08, risk_free_rate=.02)
+    args = ({}, {}, {"country": "Hong Kong"})
+    forecast = calculate_dcf(base, params, *args)
+    table = forecast["dcf_table"]
+    assert len(table) == 12 and table.iloc[0]["Year"] == "FY2025"
+    assert table.iloc[1]["Year"] == 2026 and pd.isna(table.iloc[-1]["PV (FCFF)"])
+    assert forecast["pv_cf_next_10_years"] == pytest.approx(table["PV (FCFF)"].iloc[1:11].sum())
+    assert calculate_dcf(base, params, *args, include_table=False)["dcf_table"] is None
+    grid = sensitivity_analysis(base, params, *args)
+    assert grid.shape == (11, 11)
+    for x in grid.index:
+        for y in grid.columns:
+            p = dict(params, revenue_growth_2=x, ebit_margin=y)
+            assert grid.loc[x, y] == pytest.approx(calculate_dcf(base, p, *args)["price_per_share"])
+    rates, _ = wacc_sensitivity_analysis(base, params, *args)
+    for rate, price in rates.items():
+        assert price == pytest.approx(calculate_dcf(base, dict(params, wacc=rate), *args)["price_per_share"])
+
+
+def test_public_warmup_is_bounded_and_tolerates_failure(monkeypatch):
+    calls = []
+
+    def load(symbol, apikey):
+        calls.append((symbol, apikey))
+        if symbol == "0700.HK":
+            raise TimeoutError()
+
+    class Stop:
+        def wait(self, timeout):
+            return False
+
+    monkeypatch.setattr(valuation, "get_wacc", load)
+    stop = Stop()
+    valuation.warm_examples(stop)
+    assert calls == [("0700.HK", ""), ("600519.SS", ""), ("300750.SZ", "")]
+    stop.wait = lambda seconds: True
+    valuation.warm_examples(stop)
+    assert len(calls) == 3

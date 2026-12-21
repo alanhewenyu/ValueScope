@@ -8,6 +8,8 @@ import SearchBar from "@/components/SearchBar";
 import LanguageToggle from "@/components/LanguageToggle";
 import { useI18n } from "@/lib/i18n";
 import { useAuth } from "@/lib/auth-context";
+import { preloadValuation } from "@/lib/api";
+import { useSettings } from "@/lib/settings";
 import { trackEvent } from "@/lib/gtag";
 
 export default function Home() {
@@ -16,6 +18,17 @@ export default function Home() {
   const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  const { ready, fmpApiKey } = useSettings();
+  const preloadTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const cancelPreload = () => clearTimeout(preloadTimer.current);
+  useEffect(() => () => clearTimeout(preloadTimer.current), []);
+  function prepareExample(symbol: string, delay = 180) {
+    cancelPreload();
+    if (!ready || fmpApiKey) return;
+    if (!delay) preloadValuation(symbol);
+    else preloadTimer.current = setTimeout(() => preloadValuation(symbol), delay);
+  }
 
   // Close menu on outside click
   useEffect(() => {
@@ -101,7 +114,12 @@ export default function Home() {
           <span className="text-slate-500 dark:text-slate-400">{zh ? "试算" : "Try"}</span>
           {examples.map(([symbol, name]) => (
             <Link key={symbol} prefetch={false} href={`/stock/${symbol}/dcf`}
-              onClick={() => trackEvent("home_example_click", { ticker: symbol })}
+              onMouseEnter={() => prepareExample(symbol)} onMouseLeave={cancelPreload}
+              onFocus={() => prepareExample(symbol)} onBlur={cancelPreload}
+              onClick={() => {
+                prepareExample(symbol, 0);
+                trackEvent("home_example_click", { ticker: symbol });
+              }}
               className="rounded-md px-1.5 py-2 font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 dark:text-slate-200 dark:hover:bg-slate-800">
               {name}<span className="ml-1.5 hidden font-mono text-xs text-slate-500 sm:inline dark:text-slate-400">{symbol}</span>
             </Link>

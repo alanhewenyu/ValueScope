@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from .data import fetch_market_risk_premium, fetch_forex_data, fetch_forex_akshare
 from .constants import MARGINAL_TAX_RATE, TERMINAL_RISK_PREMIUM, RISK_FREE_RATE_US, RISK_FREE_RATE_CHINA, RISK_FREE_RATE_INTERNATIONAL, CHINA_MARKET_RISK_PREMIUM
@@ -120,7 +121,9 @@ def print_wacc_details(wacc_details):
         val_str = S.value(val.rjust(max_value_length)) if is_result else val.rjust(max_value_length)
         print(f"{lbl_str} : {val_str}")
 
-def calculate_dcf(base_year_data, valuation_params, financial_data, company_info, company_profile):
+def calculate_dcf(base_year_data, valuation_params, financial_data, company_info, company_profile,
+                  *, include_table=True):
+    """Use one set of cash flows for displayed forecasts and price-only scenarios."""
     base_year = valuation_params['base_year']
     forecast_year_1 = valuation_params.get('forecast_year_1', base_year + 1)
     fy_end_month = valuation_params.get('fy_end_month', 12)
@@ -151,22 +154,18 @@ def calculate_dcf(base_year_data, valuation_params, financial_data, company_info
     ronic = valuation_params['ronic']
     risk_free_rate = valuation_params['risk_free_rate']
 
-    dcf_table = pd.DataFrame(columns=[
-        'Year', 'Revenue Growth Rate', 'Revenue', 'EBIT Margin', 'EBIT', 'Tax to EBIT', 
-        'EBIT(1-t)', 'Reinvestments', 'FCFF', 'WACC', 'Discount Factor', 'PV (FCFF)'
-    ])
-
-    base_ebit_margin = ebit / revenue  # Store base year margin for linear convergence
-
-    dcf_table.loc[0] = [
-        base_year_label, revenue_growth_rate_base_year, revenue, base_ebit_margin, ebit, tax_rate,
-        ebit * (1 - tax_rate), reinvestments_base_year, ebit * (1 - tax_rate) - reinvestments_base_year,
-        wacc, 1, (ebit * (1 - tax_rate) - reinvestments_base_year)
-    ]
+    base_ebit_margin = ebit / revenue
+    prev_revenue = revenue
+    discounted = []
+    rows = []
+    if include_table:
+        base_fcff = ebit * (1 - tax_rate) - reinvestments_base_year
+        rows.append([
+            base_year_label, revenue_growth_rate_base_year, revenue, base_ebit_margin, ebit, tax_rate,
+            ebit * (1 - tax_rate), reinvestments_base_year, base_fcff, wacc, 1, base_fcff
+        ])
 
     for year in range(1, 12):
-        prev_revenue = dcf_table.loc[year - 1, 'Revenue']
-
         if year == 1:
             revenue_growth = revenue_growth_1
         elif year <= 5:
@@ -209,26 +208,29 @@ def calculate_dcf(base_year_data, valuation_params, financial_data, company_info
         else:
             wacc_current = terminal_wacc
 
+        discount_factor = 1 / (1 + wacc_current) ** year if year <= 10 else None
+        pv_fcff = fcff * discount_factor if year <= 10 else None
         if year <= 10:
-            discount_factor = 1 / (1 + wacc_current) ** year
-        else:
-            discount_factor = None     
+            discounted.append(pv_fcff)
+        if include_table:
+            rows.append([
+                forecast_year_1 + year - 1, revenue_growth, revenue_current, ebit_margin_current,
+                ebit_current, tax_to_ebit, ebit_after_tax, reinvestments, fcff, wacc_current,
+                discount_factor, pv_fcff
+            ])
+        prev_revenue = revenue_current
 
-        if year <= 10:
-            pv_fcff = fcff * discount_factor
-        else:
-            pv_fcff = None
-
-        dcf_table.loc[year] = [
-            forecast_year_1 + year - 1, revenue_growth, revenue_current, ebit_margin_current, ebit_current,
-            tax_to_ebit, ebit_after_tax, reinvestments, fcff, wacc_current, discount_factor, pv_fcff
-        ]
-
-    terminal_fcff = dcf_table.loc[11, 'FCFF']
+    dcf_table = None
+    if include_table:
+        dcf_table = pd.DataFrame(rows, columns=[
+            'Year', 'Revenue Growth Rate', 'Revenue', 'EBIT Margin', 'EBIT', 'Tax to EBIT',
+            'EBIT(1-t)', 'Reinvestments', 'FCFF', 'WACC', 'Discount Factor', 'PV (FCFF)'
+        ])
+    terminal_fcff = fcff
     terminal_value = terminal_fcff / (terminal_wacc - risk_free_rate)
     pv_terminal_value = terminal_value / (1 + terminal_wacc) ** 10
 
-    pv_cf_next_10_years = dcf_table.loc[1:10, 'PV (FCFF)'].sum()
+    pv_cf_next_10_years = np.sum(discounted)
     enterprise_value = pv_cf_next_10_years + pv_terminal_value + cash + total_investments
 
     equity_value = enterprise_value - total_debt - minority_interest
@@ -280,7 +282,7 @@ def reverse_dcf(base_year_data, valuation_params, financial_data, company_info, 
             elif variable == 'margin':
                 params['ebit_margin'] = val
             try:
-                result = calculate_dcf(base_year_data, params, financial_data, company_info, company_profile)
+                result = calculate_dcf(base_year_data, params, financial_data, company_info, company_profile, include_table=False)
                 return result['price_per_share'] - target_price
             except Exception:
                 return float('inf')
@@ -311,18 +313,20 @@ def sensitivity_analysis(base_year_data, valuation_params, financial_data, compa
     revenue_growth_2_range = [valuation_params['revenue_growth_2'] + i for i in range(-5, 6)]
     ebit_margin_range = [valuation_params['ebit_margin'] + i for i in range(-5, 6)]
 
-    sensitivity_table = pd.DataFrame(index=revenue_growth_2_range, columns=ebit_margin_range)
+    values = []
 
     for revenue_growth_2 in revenue_growth_2_range:
+        row = []
         for ebit_margin in ebit_margin_range:
             updated_params = valuation_params.copy()
             updated_params['revenue_growth_2'] = revenue_growth_2
             updated_params['ebit_margin'] = ebit_margin
 
-            results = calculate_dcf(base_year_data, updated_params, financial_data, company_info, company_profile)
-            sensitivity_table.loc[revenue_growth_2, ebit_margin] = results['price_per_share']
+            results = calculate_dcf(base_year_data, updated_params, financial_data, company_info, company_profile, include_table=False)
+            row.append(results['price_per_share'])
+        values.append(row)
 
-    return sensitivity_table
+    return pd.DataFrame(values, index=revenue_growth_2_range, columns=ebit_margin_range)
 
 
 def print_sensitivity_table(table, valuation_params, forex_rate=None, stock_currency=None, reported_currency=None):
@@ -386,7 +390,7 @@ def wacc_sensitivity_analysis(base_year_data, valuation_params, financial_data, 
     for wacc_val in wacc_range:
         updated_params = valuation_params.copy()
         updated_params['wacc'] = wacc_val
-        result = calculate_dcf(base_year_data, updated_params, financial_data, company_info, company_profile)
+        result = calculate_dcf(base_year_data, updated_params, financial_data, company_info, company_profile, include_table=False)
         results_list[wacc_val] = result['price_per_share']
 
     return results_list, wacc_base_rounded

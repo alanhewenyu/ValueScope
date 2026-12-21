@@ -4,7 +4,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { trackEvent } from "@/lib/gtag";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Search, Loader2 } from "lucide-react";
-import { searchStocks, type SearchResult } from "@/lib/api";
+import { preloadValuation, searchStocks, type SearchResult } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSettings } from "@/lib/settings";
 
@@ -63,7 +63,7 @@ function localSearch(q: string, limit = 8): SearchResult[] {
 export default function SearchBar({ size = "md", className = "" }: SearchBarProps) {
   const router = useRouter();
   const { t, locale } = useI18n();
-  const { fmpApiKey } = useSettings();
+  const { fmpApiKey, ready } = useSettings();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [loading, setLoading] = useState(false);
@@ -143,6 +143,7 @@ export default function SearchBar({ size = "md", className = "" }: SearchBarProp
     if (size === "lg") {
       const market = /[.]HK$/i.test(symbol) ? "HK" : /[.](SS|SZ|BJ)$/i.test(symbol) ? "CN" : /[.]T$/i.test(symbol) ? "JP" : "other";
       trackEvent("home_search_submit", { market });
+      if (ready && !fmpApiKey) preloadValuation(symbol);
     }
     router.push(`/stock/${encodeURIComponent(symbol)}${size === "lg" ? "/dcf" : ""}`);
   };

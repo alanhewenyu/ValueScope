@@ -487,12 +487,31 @@ export async function getFinancials(
   return fetchAPI<FinancialData>(`/api/stock/financials/${ticker}${params}`, { cacheKey: `financials:${ticker}` });
 }
 
+// An intentional hover or search and the destination share public GETs.
+// A private request never joins the public cache or another credential's work.
+const pendingValuation = new Map<string, Promise<unknown>>();
+function valuationInput<T>(path: string, apikey: string): Promise<T> {
+  const options = { timeoutMs: 90000, retries: 0 };
+  if (apikey) return fetchAPI<T>(path + "?apikey=" + encodeURIComponent(apikey), options);
+  const pending = pendingValuation.get(path);
+  if (pending) return pending as Promise<T>;
+  const request = fetchAPI<T>(path, { ...options, cacheKey: path })
+    .finally(() => pendingValuation.delete(path));
+  pendingValuation.set(path, request);
+  return request;
+}
+
+export function preloadValuation(symbol: string) {
+  const code = symbol.toUpperCase();
+  if (!/^(?:[0-9]{4,5}[.]HK|[0-9]{6}[.](SS|SZ))$/.test(code)) return;
+  void Promise.allSettled([getDCFDefaults(code), getWACC(code)]);
+}
+
 export async function getWACC(
   ticker: string,
   apikey = ""
 ): Promise<{ wacc: number; risk_free_rate: number; details: Record<string, unknown> }> {
-  const params = apikey ? `?apikey=${apikey}` : "";
-  return fetchAPI(`/api/valuation/wacc/${ticker}${params}`, { cacheKey: `wacc:${ticker}` });
+  return valuationInput(`/api/valuation/wacc/${encodeURIComponent(ticker)}`, apikey);
 }
 
 export async function runDCF(params: {
@@ -520,8 +539,7 @@ export async function getDCFDefaults(
   ticker: string,
   apikey = ""
 ): Promise<DCFDefaults> {
-  const params = apikey ? `?apikey=${apikey}` : "";
-  return fetchAPI<DCFDefaults>(`/api/valuation/dcf-defaults/${ticker}${params}`, { timeoutMs: 90000, retries: 0, cacheKey: `dcf-defaults:${ticker}` });
+  return valuationInput<DCFDefaults>(`/api/valuation/dcf-defaults/${encodeURIComponent(ticker)}`, apikey);
 }
 
 export async function getBuffettValuation(
