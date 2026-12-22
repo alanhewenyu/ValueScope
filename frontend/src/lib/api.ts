@@ -49,7 +49,16 @@ export function seedCache(key: string, data: unknown) {
   setCache(key, data);
 }
 
+// Per-tab binding. Capture once per request, including retries and downloads.
+let bookKey: string | undefined;
+function scopedPath(path: string) {
+  if (!bookKey || !path.startsWith("/api/portfolio/")) return path;
+  return path + (path.includes("?") ? "&" : "?") + "book=" + encodeURIComponent(bookKey);
+}
+
 async function fetchAPI<T>(path: string, options?: RequestInit & { timeoutMs?: number; retries?: number; cacheKey?: string }): Promise<T> {
+  const scope = bookKey;
+  path = scopedPath(path);
   // Return cached response for GET requests if available
   const cacheKey = options?.cacheKey;
   if (cacheKey) {
@@ -62,6 +71,7 @@ async function fetchAPI<T>(path: string, options?: RequestInit & { timeoutMs?: n
   const externalSignal = options?.signal;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (path.startsWith("/api/portfolio/") && scope !== bookKey) throw new DOMException("Portfolio changed", "AbortError");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     // If caller provided a signal (e.g. from useEffect cleanup), link it
@@ -103,6 +113,9 @@ async function fetchAPI<T>(path: string, options?: RequestInit & { timeoutMs?: n
         throw new ApiError(err.detail || `API error: ${res.status}`, "", res.status);
       }
       const data = await res.json();
+      if (path.startsWith("/api/portfolio/") && scope !== bookKey) {
+        throw new DOMException("Portfolio changed", "AbortError");
+      }
       if (cacheKey) setCache(cacheKey, data);
       return data;
     } catch (e) {
@@ -847,6 +860,7 @@ export interface PortfolioHolding {
   dividends_cny?: number;     // net dividends from the ledger (Flex-fed)
   total_return_cny?: number;  // pnl_cny + realized + dividends
   total_return_pct?: number | null; // total_return_cny / current cost basis
+  daily_base_cny?: number | null;
   daily_pnl: number | null;
   daily_pnl_pct: number | null;
   daily_pnl_cny: number | null;
@@ -860,7 +874,16 @@ export interface PortfolioHolding {
   weight: number;
 }
 
-export interface PortfolioSummary {
+export interface ValuationStatus {
+  valued_at?: string;
+  price_dates?: string[];
+  undated_price_count?: number;
+  cached_fx?: string[];
+  cost_fallback_count?: number;
+  stale_price_count?: number;
+}
+
+export interface PortfolioSummary extends ValuationStatus {
   report_year?: number;
   year_open_date?: string | null;
   unit_nav_priced_on?: string | null;
@@ -873,6 +896,7 @@ export interface PortfolioSummary {
   unit_nav_est?: number | null;  // live intraday estimate (display only)
   ytd_mwr?: number | null;       // money-weighted return % (Modified Dietz) since ytd_mwr_start
   ytd_mwr_start?: string | null;
+  ytd_mwr_capture?: string | null;
   equity_cny: number;
   cash_cny: number;
   leverage_cny: number;
@@ -883,7 +907,9 @@ export interface PortfolioSummary {
   total_pnl_capital: number;
   total_cost_cny: number;
   total_pnl_pct: number;
-  daily_pnl_cny: number;
+  daily_pnl_cny: number | null;
+  daily_covered?: number;
+  daily_missing?: number;
   ytd_pnl_cny: number | null;
 }
 
@@ -895,6 +921,8 @@ export interface CashBalance {
 
 export interface PortfolioData {
   holdings: PortfolioHolding[];
+  risk?: RiskData;
+  daily_closed?: Pick<PortfolioHolding, "ticker" | "broker" | "market" | "market_value_cny" | "daily_pnl_cny" | "daily_base_cny">[];
   fx: Record<string, number>;
   cash: CashBalance[];
   summary: PortfolioSummary;
@@ -987,12 +1015,20 @@ export async function getPortfolioStatus(signal?: AbortSignal): Promise<Portfoli
   return fetchAPI<PortfolioStatus>("/api/portfolio/status", { signal });
 }
 
-export interface PortfolioInfo { name: string; active: boolean; }
+export interface PortfolioInfo { name: string; active: boolean; key?: string; }
 export async function listPortfolios(signal?: AbortSignal): Promise<PortfolioInfo[]> {
-  return fetchAPI<PortfolioInfo[]>("/api/portfolio/portfolios", { signal });
+  const books = await fetchAPI<PortfolioInfo[]>("/api/portfolio/portfolios", { signal });
+  // A stale response must never retarget subsequent writes to a different book.
+  const active = books.find(b => b.active);
+  if (bookKey && active?.key !== bookKey) throw new Error("账本与请求不一致，请重新打开组合页");
+  if (books.length > 1 && !active?.key) throw new Error("账本未绑定，请核对本机后端版本和账本配置");
+  if (!signal?.aborted) bookKey = active?.key;
+  return books;
 }
-export async function switchPortfolio(name: string): Promise<void> {
-  await fetchAPI<unknown>(`/api/portfolio/portfolios/switch?name=${encodeURIComponent(name)}`, { method: "POST" });
+export async function switchPortfolio(name: string, expectedKey: string): Promise<void> {
+  const next = await fetchAPI<{key: string}>(`/api/portfolio/portfolios/switch?name=${encodeURIComponent(name)}`, { method: "POST" });
+  if (!next.key || next.key !== expectedKey) throw new Error("账本未绑定，请刷新");
+  bookKey = next.key;
 }
 
 export async function getPortfolioHoldings(signal?: AbortSignal): Promise<PortfolioData> {
@@ -1012,7 +1048,15 @@ export async function getClosedTrades(signal?: AbortSignal): Promise<ClosedTrade
 }
 
 export async function getSnapshots(limit = 90, signal?: AbortSignal): Promise<Snapshot[]> {
-  return fetchAPI<Snapshot[]>(`/api/portfolio/snapshots?limit=${limit}`, { signal });
+  const read = (n: number) => fetchAPI<Snapshot[]>("/api/portfolio/snapshots?limit=" + n, {signal});
+  try {
+    return await read(limit);
+  } catch (err) {
+    // Older local backends accept at most 365 snapshots. Never retry unrelated 422s.
+    if (limit > 365 && !signal?.aborted && err instanceof ApiError && err.status === 422 &&
+        err.code === "validation" && err.message === "limit") return read(365);
+    throw err;
+  }
 }
 
 export async function getMarginBalances(): Promise<MarginBalance[]> {
@@ -1072,7 +1116,7 @@ export interface RiskGridCell {
   coverages?: Record<string, number>; // per financing account
 }
 
-export interface RiskData {
+export interface RiskData extends ValuationStatus {
   nav: number;
   total_assets: number;
   debt: number;
@@ -1089,7 +1133,14 @@ export async function getRisk(): Promise<Partial<RiskData>> {
   return fetchAPI<Partial<RiskData>>("/api/portfolio/risk");
 }
 
+export type ReconItem = {
+  kind: string; ticker: string;
+  confirmed_add?: { before: number; after: number; average: number; cost: number;
+    broker: string; currency: string; account: string; report_date: string };
+};
+
 export interface IbkrReconDiff {
+  buy_check?: {gap: number; covered: number; count: number; broker: string; currency: string; cost: number; block?: string};
   kind: "qty" | "cost" | "missing_tracker" | "missing_ibkr" | "cash";
   ticker: string;
   tracker: number | null;
@@ -1098,6 +1149,7 @@ export interface IbkrReconDiff {
 }
 
 export interface IbkrRecon {
+  revision: string;
   report_date: string;
   account: string;
   checked_positions: number;
@@ -1115,10 +1167,13 @@ export interface IbkrRecon {
   stale?: boolean;
   fetched_at?: string | null;
   unavailable?: boolean;
+  reason?: string;
+  previous_reason?: string;
+  retry_at?: number; // Unix seconds, from the original failure
 }
 
 export async function getIbkrRecon(): Promise<Partial<IbkrRecon>> {
-  return fetchAPI<Partial<IbkrRecon>>("/api/portfolio/ibkr-recon");
+  return fetchAPI<Partial<IbkrRecon>>("/api/portfolio/ibkr-recon", { timeoutMs: 90000, retries: 0 });
 }
 
 export interface IbkrReconApplyResult {
@@ -1127,27 +1182,26 @@ export interface IbkrReconApplyResult {
   report_date?: string;
 }
 
-// One-click apply for mechanical diffs (cash/cost). The backend re-derives
-// amounts from the Flex statement; we only name which diffs to apply.
+// Quantities come from the statement. An unmatched add requires a confirmed average.
 export async function applyIbkrRecon(
-  items: { kind: string; ticker: string }[],
+  items: ReconItem[], revision: string,
 ): Promise<IbkrReconApplyResult> {
   return fetchAPI<IbkrReconApplyResult>("/api/portfolio/ibkr-recon/apply", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ items }),
+    body: JSON.stringify({ items, revision }),
   });
 }
 
 // Whitelist a known intentional diff (e.g. transfer-in cost conventions);
 // pinned to both sides' values — reappears if either side moves.
 export async function ignoreIbkrRecon(
-  items: { kind: string; ticker: string }[],
+  items: { kind: string; ticker: string }[], revision: string,
 ): Promise<{ ignored: { kind: string; ticker: string }[] }> {
   return fetchAPI("/api/portfolio/ibkr-recon/ignore", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ items }),
+    body: JSON.stringify({ items, revision }),
   });
 }
 
@@ -1459,12 +1513,12 @@ export async function exportPortfolio(): Promise<Record<string, unknown[]>> {
 }
 
 export function getPortfolioExcelUrl(): string {
-  return `${API_BASE}/api/portfolio/export-excel`;
+  return API_BASE + scopedPath("/api/portfolio/export-excel");
 }
 
 /** Download portfolio as Excel file (handles auth headers). */
 export async function downloadPortfolioExcel(): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/portfolio/export-excel`, {
+  const res = await fetch(getPortfolioExcelUrl(), {
     headers: { ...getAuthHeader() },
   });
   if (!res.ok) throw new Error(`Export failed: ${res.status}`);

@@ -2,6 +2,8 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
+import { IbkrReconBanner } from "./IbkrReconBanner";
+import { bookDate, openingDate, pricedSnapshots, benchmarkWindow, usableCloses, expectedClose, missingCloses, dailyReturnsFor, dailyStats, dailyCoverage } from "@/lib/portfolio-comparison";
 import Navbar from "@/components/Navbar";
 import PortfolioPreview from "@/components/PortfolioPreview";
 import { useSettings } from "@/lib/settings";
@@ -19,16 +21,11 @@ import {
   getFxImpact,
   type FxImpact,
   getIbkrRecon,
-  applyIbkrRecon,
-  ignoreIbkrRecon,
-  clearIbkrReconIgnores,
   getDividends,
   type DividendLedger,
   type IbkrRecon,
-  getRisk,
   type RiskData,
   upsertPosition,
-  deletePosition,
   updateCash,
   deleteCash,
   updateMargin,
@@ -184,36 +181,12 @@ function FlowFields({ zh, inputCls, flowDirection, setFlowDirection, flowCurrenc
 // backend's cache window — refetching sooner only queues behind it.
 const BENCH_REUSE_MS = 10 * 60 * 1000;
 
-/** Hero: the 3-second answer — one sentence + one clean YTD curve vs CSI 300.
- *  Details live in the Performance tab; clicking the hero jumps there. */
-function bookDate() {
-  // Beijing 06:00 is 22:00 UTC on the prior calendar day.
-  return new Date(Date.now() + 2 * 3600000).toISOString().slice(0, 10);
-}
-
-function openingDate(year: number) {
-  const d = new Date(Date.UTC(year, 0, 0));
-  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() - 1);
-  return d.toISOString().slice(0, 10);
-}
-
-function pricedSnapshots(rows: Snapshot[]) {
-  // Keep one official observation per close. A next-morning close takes
-  // precedence over an onboarding sample captured the previous afternoon.
-  const byDate = new Map<string, Snapshot>();
-  for (const row of [...rows].sort((a, b) => a.date.localeCompare(b.date))) {
-    const date = row.priced_on ?? new Date(Date.parse(row.date) - 86400000).toISOString().slice(0, 10);
-    byDate.set(date, { ...row, date });
-  }
-  return [...byDate.values()];
-}
-
-function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitNavEst, unitNavDate, ytdMwr }: {
-  locale: string; year: number; pricedDate?: string | null; onGoPerformance: () => void;
+function HeroSummary({ locale, year, partial, pricedDate, onGoPerformance, unitNav, unitNavEst, unitNavDate, ytdMwr }: {
+  locale: string; year: number; partial?: boolean; pricedDate?: string | null; onGoPerformance: () => void;
   unitNav?: number | null; unitNavEst?: number | null; unitNavDate?: string | null; ytdMwr?: number | null;
 }) {
   const zh = locale === "zh";
-  const [series, setSeries] = useState<{ date: string; val: number }[]>([]);
+  const [snapshots, setSnapshots] = useState<{ date: string; val: number }[]>([]);
   const [benchData, setBenchData] = useState<Record<string, BenchmarkPoint[]>>({});
   const [benchName, setBenchName] = useState<string>(() =>
     (typeof window !== "undefined" && localStorage.getItem("vs_hero_bench")) || "CSI 300");
@@ -221,8 +194,9 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
   const [fxImpact, setFxImpact] = useState<FxImpact | null>(null);
   const [comparisonRevision, setComparisonRevision] = useState("");
   const [benchLoaded, setBenchLoaded] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
   const heroSvgRef = React.useRef<SVGSVGElement>(null);
-  const requestedRevision = `${unitNavDate ?? ""}|${unitNav ?? ""}|${unitNavEst ?? ""}`;
+  const requestedRevision = `${unitNavDate ?? ""}|${unitNav ?? ""}|${pricedDate ?? ""}`;
 
   // The effect below re-runs every time a piece of unit-NAV state lands, and
   // each run used to start its own benchmark download. Aborting one only
@@ -259,19 +233,7 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
           val: s.unit_nav != null && s.unit_nav > 0 ? s.unit_nav
             : (s.capital && s.capital > 0 && s.net_assets != null ? s.net_assets / s.capital : NaN),
         }))
-        .filter((p) => Number.isFinite(p.val));
-      // Fold in the intraday estimate (same rule as PerformanceChart): the
-      // YTD % and sparkline then track the live session, not yesterday's
-      // close. Official unit NAV stays untouched in the rows below. The
-      // divergence gate keeps weekends/holidays on the pure official series
-      // (closed markets ⇒ estimate == official).
-      if (unitNavEst && pts.length
-          && Math.abs(unitNavEst - pts[pts.length - 1].val) >= 0.0001) {
-        const today = bookDate();
-        const last = pts[pts.length - 1];
-        if (today > last.date) pts.push({ date: today, val: unitNavEst });
-        else if (today === last.date) last.val = unitNavEst;
-      }
+        .filter((p) => Number.isFinite(p.val) && p.val > 0);
       const nextBenchData = pts.length >= 2
         ? await loadBenchmarks(pts[0].date).catch(() => ({}))
         : {};
@@ -280,7 +242,8 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
       // Commit the portfolio and benchmark series together.  Updating them
       // separately can briefly pair a new NAV snapshot with the previous
       // benchmark comparison and show a stale beating/trailing figure.
-      setSeries(pts);
+      setHistoryError(false);
+      setSnapshots(pts);
       setBenchData(nextBenchData);
       setBenchLoaded(true);
       setComparisonRevision(revision);
@@ -288,15 +251,25 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
     loadComparison().catch((e: unknown) => {
       // Preserve the last internally consistent pair on transient failures;
       // its comparison remains hidden because its revision no longer matches.
-      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (ac.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
+      setHistoryError(true);
     });
     getFxImpact().then((r) => { if (r && r.fx_pp != null) setFxImpact(r as FxImpact); }).catch(() => {});
     return () => ac.abort();
-  }, [year, unitNavEst, unitNav, unitNavDate, requestedRevision, loadBenchmarks]);
+  }, [year, requestedRevision, loadBenchmarks]);
 
+  if (historyError) return <p role="status" className="mb-3 text-sm text-amber-700">{zh ? "净值快照加载失败，请检查本机后端。" : "Could not load NAV snapshots. Check the local backend."}</p>;
+  if (!snapshots.length) return benchLoaded ? <p className="mb-3 text-sm text-gray-500">{zh ? "本期暂无有效净值快照。" : "No valid NAV snapshots for this period."}</p> : null;
+  const official = snapshots;
+  const lastOfficial = official[official.length - 1];
+  const officialNav = unitNav ?? lastOfficial.val;
+  const today = bookDate();
+  const liveEst = unitNavEst != null && unitNavEst > 0 && today > lastOfficial.date
+    && Math.abs(unitNavEst - officialNav) >= 0.0001 ? unitNavEst : null;
+  const series = liveEst != null ? [...official, { date: today, val: liveEst }] : official;
   if (series.length < 2) return series.length === 1 ? (
     <div className="mb-3 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-sm">
-      <b>{year} · {zh ? "期初净值" : "Opening NAV"} {series[0].val.toFixed(4)}</b>
+      <b>{year} · {partial ? (zh ? "首条可用净值" : "First available NAV") : (zh ? "期初净值" : "Opening NAV")} {series[0].val.toFixed(4)}</b>
       <div className="text-xs text-gray-500 mt-1">{series[0].date} · {zh ? "等待下一期净值，暂不比较收益" : "Waiting for the next valuation"}</div>
     </div>
   ) : null;
@@ -304,28 +277,19 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
   const benchLabels: Record<string, string> = zh
     ? { "CSI 300": "沪深300", "S&P 500": "标普500", "Nasdaq 100": "纳指100", "Hang Seng": "恒生" }
     : { "CSI 300": "CSI 300", "S&P 500": "S&P 500", "Nasdaq 100": "NDX 100", "Hang Seng": "HSI" };
-  // Rebase at the last index close ON OR BEFORE the portfolio's first
-  // snapshot (the endpoint returns a 10-day lead-in for exactly this):
-  // snapshots exist on Saturdays pricing Friday's close, so taking the
-  // first close AFTER the start used to swallow a full session (~1pp).
-  const benchRaw = (benchData[benchName] || []).filter((p) => p.date <= series[series.length - 1].date);
+  const benchRaw = usableCloses(benchData[benchName] || []);
   const benchLead = benchRaw.filter((p) => p.date <= series[0].date);
   const benchBase = benchLead.length ? benchLead[benchLead.length - 1].close : null;
   const bench = benchBase && benchBase > 0
     ? [{ date: series[0].date, val: benchBase },
-       ...benchRaw.filter((p) => p.date > series[0].date).map((p) => ({ date: p.date, val: p.close }))]
+       ...benchRaw.filter((p) => p.date > series[0].date && p.date <= series[series.length - 1].date).map((p) => ({ date: p.date, val: p.close }))]
     : [];
 
-  const officialNav = unitNav ?? series[series.length - 1].val;
-  const liveEst = unitNavEst != null && Math.abs(unitNavEst - officialNav) >= 0.0001 ? unitNavEst : null;
-
   const portRet = (series[series.length - 1].val / series[0].val - 1) * 100;
-  const benchRet = bench.length >= 2 ? (bench[bench.length - 1].val / bench[0].val - 1) * 100 : null;
-  // Both series carry pricing dates. Compare on an observed common day.
-  const benchEndDate = bench.length >= 2 ? bench[bench.length - 1].date : null;
-  const portEndVal = [...series].reverse().find(p => !benchEndDate || p.date <= benchEndDate)?.val;
-  const diff = benchRet != null && portEndVal != null && series.some(p => p.date === benchEndDate) ? (portEndVal / series[0].val - 1) * 100 - benchRet : null;
-  const diffTruncated = portEndVal !== series[series.length - 1].val;
+  const comparison = benchmarkWindow(official, benchRaw);
+  const diff = comparison?.diff ?? null;
+  const benchEndDate = benchRaw[benchRaw.length - 1]?.date;
+  const comparisonEnd = comparison?.date;
 
   // Indexed to 100 for the mini chart
   const norm = (pts: { val: number }[]) => pts.map((p) => (p.val / pts[0].val) * 100);
@@ -369,19 +333,10 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
     return k;
   };
 
-  // The snapshot dated D prices D-1's close. That date is both what the
-  // official row shows ("07-18收" instead of a relative "prev close", which
-  // reads wrong on weekends — Sunday's official NAV is Friday's close, not
-  // yesterday's) and what benchmark freshness is measured against below.
-  // Noon-UTC anchor sidesteps timezone/DST edge cases.
-  const portPricedIso = (() => {
-    if (pricedDate) return pricedDate;
-    if (!unitNavDate) return series[series.length - 1]?.date ?? null;
-    const d = new Date(unitNavDate + "T12:00:00Z");
-    d.setUTCDate(d.getUTCDate() - 1);
-    return d.toISOString().slice(0, 10);
-  })();
-  const navCloseDate = unitNavDate && portPricedIso ? portPricedIso.slice(5) : null;
+  // Snapshot dates have already been normalized to closing dates.
+  const portPricedIso = pricedDate ?? lastOfficial.date;
+  const expected = expectedClose(today);
+  const waiting = portPricedIso < expected && Number(today.slice(0, 4)) === year;
 
   // Benchmark freshness, said out loud. The comparison above truncates the
   // portfolio to the benchmark's last close, so a feed that quietly stops
@@ -394,8 +349,8 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
   const benchLagDays = benchEndDate && portPricedIso
     ? Math.round((Date.parse(portPricedIso) - Date.parse(benchEndDate)) / 86400000)
     : 0;
-  const benchStale = benchLagDays > 3;
-  const benchUnavailable = benchLoaded && bench.length < 2;
+  const benchStale = benchLagDays > 0;
+  const benchUnavailable = benchLoaded && comparison == null;
 
   return (
     <div onClick={onGoPerformance}
@@ -404,7 +359,7 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
       <div className="flex flex-col sm:justify-between gap-2 sm:gap-0">
         <div>
           <div className="text-[11px] text-gray-500">
-            {zh ? `${year} · 净值收益 TWR（自 ${series[0].date}）` : `${year} TWR · since ${series[0].date}`}
+            {partial && (zh ? "非完整年度 · " : "Partial period · ")}{zh ? `${year} · 净值收益 TWR（自 ${series[0].date}）` : `${year} TWR · since ${series[0].date}`}
           </div>
           <div className={`text-2xl sm:text-3xl font-semibold leading-tight ${pnlColor(portRet)}`}>
             {portRet >= 0 ? "+" : ""}{portRet.toFixed(1)}%
@@ -421,20 +376,27 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
           {diff != null && comparisonRevision === requestedRevision && (
             <div className="text-xs text-gray-500 dark:text-gray-400 mt-0.5"
               title={zh
-                ? `基准同窗口（自 ${series[0].date}${diffTruncated && benchEndDate ? `，截至 ${benchEndDate} 收盘——该基准尚无更新交易日，组合侧也截断到同一时点` : ""}）、已折算人民币口径——与行情软件的"年初至今/本币"数字不可比`
-                : `Benchmark over the same window (since ${series[0].date}${diffTruncated && benchEndDate ? `, through ${benchEndDate}'s close — the portfolio side is truncated to match` : ""}), converted to CNY — not comparable to quote-app YTD figures`}>
+                ? `组合及基准均以人民币计算，自 ${series[0].date} 至 ${comparisonEnd} 收盘`
+                : `Portfolio and benchmark in CNY, from ${series[0].date} through the ${comparisonEnd} close`}>
               {zh
-                ? `${diff >= 0 ? "跑赢" : "跑输"}${benchLabels[benchName]} ${Math.abs(diff).toFixed(1)}pp（同窗口·¥口径${diffTruncated && benchEndDate ? `·截至${benchEndDate.slice(5)}收` : ""}）`
-                : `${diff >= 0 ? "beating" : "trailing"} ${benchLabels[benchName]} by ${Math.abs(diff).toFixed(1)}pp (same window${diffTruncated && benchEndDate ? ` to ${benchEndDate.slice(5)} close` : ""}, CNY)`}
+                ? `${diff >= 0 ? "跑赢" : "跑输"}${benchLabels[benchName]} ${Math.abs(diff).toFixed(1)}pp（同窗口·¥口径·截至${comparisonEnd?.slice(5)}收）`
+                : `${diff >= 0 ? "beating" : "trailing"} ${benchLabels[benchName]} by ${Math.abs(diff).toFixed(1)}pp (same window to ${comparisonEnd?.slice(5)} close, CNY)`}
             </div>
           )}
+          <div className="mt-1 text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
+            {zh ? "组合收盘 " : "NAV close "}{portPricedIso.slice(5)} · {benchLabels[benchName]} {benchEndDate?.slice(5) ?? "—"}
+          </div>
+          {waiting && <div role="status" className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+            {zh ? `尚无 ${expected.slice(5)} 收盘快照，请核对定时任务。`
+              : `Awaiting ${expected.slice(5)} NAV. Check the scheduled snapshot.`}
+          </div>}
           {(benchUnavailable || benchStale) && (
             <div className="text-[10px] text-amber-600 dark:text-amber-500 mt-0.5"
               title={benchUnavailable
-                ? (zh ? "数据源未返回该基准的行情，跑赢/跑输一行暂不显示；稍后刷新即可"
-                      : "The data source returned nothing for this benchmark, so the comparison is hidden; refresh later")
-                : (zh ? `该基准最后收盘为 ${benchEndDate}，比组合的定价日 ${portPricedIso} 落后 ${benchLagDays} 天；对比窗口已截断到该日（也可能是该市场休市）`
-                      : `This benchmark last closed ${benchEndDate}, ${benchLagDays} days behind the portfolio's ${portPricedIso} pricing date; the comparison window is truncated to it (that market may also be on holiday)`)}>
+                ? (zh ? "缺少起点行情或共同收盘日，暂时无法计算差额"
+                      : "A starting price or shared closing date is missing for this benchmark")
+                : (zh ? `该基准最后收盘为 ${benchEndDate}，比组合的定价日 ${portPricedIso} 落后 ${benchLagDays} 天；差额取最近的共同收盘日（也可能是该市场休市）`
+                      : `This benchmark last closed ${benchEndDate}, ${benchLagDays} days behind the portfolio's ${portPricedIso} pricing date; the comparison uses the last shared close (that market may also be on holiday)`)}>
               {benchUnavailable
                 ? (zh ? `⚠ ${benchLabels[benchName]} 基准数据暂不可用` : `⚠ ${benchLabels[benchName]} benchmark unavailable`)
                 : (zh ? `⚠ ${benchLabels[benchName]} 数据延迟 ${benchLagDays} 天 · 最新收盘 ${benchEndDate?.slice(5)}`
@@ -444,10 +406,9 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
         </div>
         <div className="flex flex-wrap gap-x-4 gap-y-0.5 sm:block sm:space-y-1 sm:border-t sm:border-gray-100 sm:dark:border-gray-800 sm:pt-2 sm:mt-2">
           <div className="flex gap-1.5 sm:gap-0 sm:justify-between text-[11px] text-gray-500 dark:text-gray-400"
-            title={unitNavDate ? (zh ? `官方净值，快照 ${unitNavDate}（定价前一交易日收盘）` : `Official NAV from the ${unitNavDate} snapshot (prices the prior session's close)`) : undefined}>
+            title={unitNavDate ? (zh ? `官方净值，定价日 ${portPricedIso}，快照日 ${unitNavDate}` : `NAV priced on ${portPricedIso}, recorded on ${unitNavDate}`) : undefined}>
             <span>
               {zh ? "单位净值" : "Unit NAV"}
-              {navCloseDate && <span className="text-gray-400 dark:text-gray-500">{zh ? ` · ${navCloseDate}收` : ` · ${navCloseDate} cl.`}</span>}
             </span>
             <span className="font-mono">{officialNav.toFixed(4)}</span>
           </div>
@@ -460,7 +421,7 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
           {ytdMwr != null && (
             <div className="flex gap-1.5 sm:gap-0 sm:justify-between text-[11px] text-gray-500 dark:text-gray-400">
               <span>{zh ? "资金加权" : "Money-wtd"}</span>
-              <span className="font-mono">{ytdMwr >= 0 ? "+" : ""}{ytdMwr.toFixed(1)}%</span>
+              <span className="font-mono">{ytdMwr >= 0 ? "+" : ""}{ytdMwr.toFixed(2)}%</span>
             </div>
           )}
           {fxImpact && (
@@ -534,13 +495,24 @@ function HeroSummary({ locale, year, pricedDate, onGoPerformance, unitNav, unitN
         );
       })()}
       <div className="flex justify-between text-[10px] text-gray-400 font-mono mt-0.5">
-        <span>{series[0].date}{zh ? (series[0].date === openingDate(year) ? "（上年收盘）" : "（记账起点）") : ""}</span>
+        <span>{series[0].date}{zh ? (series[0].date === openingDate(year) ? "（上年收盘）" : "（区间起点）") : ""}</span>
         <span>{series[series.length - 1].date}</span>
       </div>
       </div>
       </div>
     </div>
   );
+}
+
+function netReturnCaption(summary: PortfolioData["summary"], zh: boolean) {
+  const { ytd_mwr: rate, ytd_mwr_start: start } = summary;
+  if (summary.report_year == null) return zh ? "需重启新版后端" : "Updated backend required";
+  if (summary.year_gap) return zh ? "缺少年初快照" : "Opening NAV missing";
+  if (summary.stale_price_count) return (zh ? "报价缺失或过期 · " : "Missing or stale quotes · ") + summary.stale_price_count;
+  if (summary.ytd_net_pnl == null) return zh ? "缺少有效期初净值" : "Opening NAV unavailable";
+  if (rate == null || !Number.isFinite(rate) || !start) return zh ? "资金加权收益率暂不可用" : "Money-weighted return unavailable";
+  const period = zh ? "自 " + start + " 收盘" : "Since " + start + " close";
+  return pctStr(rate) + (zh ? " 资金加权 (Dietz)" : " money-wtd. (Dietz)") + "\n" + period;
 }
 
 function KpiCard({ label, value, sub, subColor }: {
@@ -550,7 +522,7 @@ function KpiCard({ label, value, sub, subColor }: {
     <div className="flex-1 min-w-[130px] p-3 rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800">
       <div className="text-[10px] text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-0.5">{label}</div>
       <div className="text-base sm:text-lg break-words font-semibold font-mono text-gray-900 dark:text-white leading-tight">{value}</div>
-      {sub && <div className={`text-xs font-mono mt-0.5 ${subColor || "text-gray-500"}`}>{sub}</div>}
+      {sub && <div className={`text-xs font-mono mt-0.5 whitespace-pre-line ${subColor || "text-gray-500"}`}>{sub}</div>}
     </div>
   );
 }
@@ -574,44 +546,9 @@ function FxBanner({ fx }: { fx: Record<string, number> }) {
 // Per-market P&L Strip
 // ══════════════════════════════════════════
 
-function PnlStrip({ label, items, markets, locale }: {
-  label: string;
-  items: { market: string; pnl: number; pct?: number }[];
-  markets?: string[];
-  locale: string;
-}) {
-  if (!items.length) return null;
-  const itemMap = Object.fromEntries(items.map((it) => [it.market, it]));
-  const orderedMarkets = markets || items.map((it) => it.market);
-  const cols = orderedMarkets.length;
-  return (
-    <div className="flex items-baseline gap-2 text-xs font-mono">
-      <span className="text-gray-400 opacity-60 whitespace-nowrap w-10 text-right shrink-0">{label}</span>
-      <div className="grid gap-x-3 overflow-x-auto" style={{ gridTemplateColumns: `repeat(${cols}, auto)` }}>
-        {orderedMarkets.map((m) => {
-          const it = itemMap[m];
-          const pnl = it?.pnl ?? 0;
-          const pct = it?.pct ?? 0;
-          return (
-            <span key={m} className={`whitespace-nowrap ${pnl !== 0 ? pnlColor(pnl) : "text-gray-300 dark:text-gray-600"}`}>
-              {mktLabel(m, locale)} {pnlSign(pnl)}
-              {pct != null && <span className="opacity-70">({pnlSign(pct, 1)}%)</span>}
-            </span>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-// ══════════════════════════════════════════
-// Asset Allocation Bar
-// ══════════════════════════════════════════
-
-function AllocationBar({ title, items, locale }: {
+function AllocationBar({ title, items }: {
   title: string;
   items: { label: string; value: number; color: string }[];
-  locale: string;
 }) {
   const total = items.reduce((s, i) => s + i.value, 0);
   if (total <= 0) return null;
@@ -664,8 +601,8 @@ function SectionTitle({ children, note }: { children: React.ReactNode; note?: st
 // Holdings Table
 // ══════════════════════════════════════════
 
-function HoldingsTable({ holdings, summary, locale, onEdit, onTrade, compact, onShowAll }: {
-  holdings: PortfolioHolding[]; summary: PortfolioData["summary"]; locale: string;
+function HoldingsTable({ holdings, locale, onEdit, onTrade, compact, onShowAll }: {
+  holdings: PortfolioHolding[]; locale: string;
   onEdit?: (h: PortfolioHolding) => void;
   onTrade?: (h: PortfolioHolding, dir: "buy" | "sell") => void;
   compact?: boolean;
@@ -854,9 +791,9 @@ function HoldingsTable({ holdings, summary, locale, onEdit, onTrade, compact, on
                   <td className="text-right px-2 py-1.5">{fmtNum(h.quantity, h.quantity % 1 === 0 ? 0 : 2)}</td>
                   <td className="text-right px-2 py-1.5 text-gray-500">{fmtNum(h.cost_price)}</td>
                   <td className={`text-right px-2 py-1.5 whitespace-nowrap ${h.price_stale ? "text-gray-400 italic" : ""}`}>
-                    {h.price == null ? "—" : fmtNum(h.price)}
+                    {h.price == null ? (locale === "zh" ? "缺价·按成本" : "At cost") : fmtNum(h.price)}
                     {h.price_date && (
-                      <span className="ml-1 text-[10px] text-gray-400" title={locale === "zh" ? `单位净值日期 ${h.price_date}` : `NAV date ${h.price_date}`}>
+                      <span className="ml-1 text-[10px] text-gray-400" title={locale === "zh" ? `行情日期 ${h.price_date}` : `Quote date ${h.price_date}`}>
                         {h.price_date.slice(5)}
                       </span>
                     )}
@@ -934,7 +871,8 @@ function HoldingsTable({ holdings, summary, locale, onEdit, onTrade, compact, on
             {filtered.length > 0 && !compact && (() => {
               const fMvCny = filtered.reduce((s, h) => s + h.market_value_cny, 0);
               const fCostCny = filtered.reduce((s, h) => s + (h.market_value_cny - (h.pnl_cny ?? 0)), 0);
-              const fDailyPnl = filtered.reduce((s, h) => s + (h.daily_pnl_cny ?? 0), 0);
+              const {pnl: fDailyPnl, covered, total} = dailyStats(filtered);
+              const coverage = dailyCoverage(covered, total, locale === "zh");
               const fYtdPnl = filtered.reduce((s, h) => s + (h.ytd_pnl_cny ?? 0), 0);
               const fTotalPnl = filtered.reduce((s, h) => s + (h.pnl_cny ?? 0), 0);
               const fRealized = filtered.reduce((s, h) => s + (h.realized_cny ?? 0), 0);
@@ -951,7 +889,7 @@ function HoldingsTable({ holdings, summary, locale, onEdit, onTrade, compact, on
                     <td className="text-right px-2 py-2">{formatNumber(fMvCny)}</td>
                     <td className="text-right px-2 py-2">{fWt.toFixed(1)}%</td>
                     {showDaily && <>
-                      <td className={`text-right px-2 py-2 ${pnlColor(fDailyPnl)}`}>{pnlSign(fDailyPnl)}</td>
+                      <td className={`text-right px-2 py-2 ${pnlColor(fDailyPnl)}`}>{pnlSign(fDailyPnl)}{coverage && <div className="text-xs text-amber-600">{coverage}</div>}</td>
                       <td />
                     </>}
                     {showYtd && <>
@@ -992,7 +930,7 @@ function HoldingsTable({ holdings, summary, locale, onEdit, onTrade, compact, on
 // Cash Table (pivot by account × currency)
 // ══════════════════════════════════════════
 
-function CashTable({ cash, fx, locale }: { cash: PortfolioData["cash"]; fx: Record<string, number>; locale: string; }) {
+function CashTable({ cash, locale }: { cash: PortfolioData["cash"]; locale: string; }) {
   if (!cash || cash.length === 0) return null;
   const currencies = ["CNY", "USD", "HKD", "JPY"].filter((c) => cash.some((r) => r.currency === c));
   const cashOrder: Record<string, number> = { "中信": 1, "中信B股": 2, "招商": 3, "招商永隆": 4, "富途": 5, "招商银行": 10, "汇丰银行": 11, "支付宝": 12, "在途": 20 };
@@ -1075,9 +1013,8 @@ function RiskAlertBanner({ risk, locale, onGoRisk }: {
 
 function RiskStressSection({ locale, risk }: { locale: string; risk: Partial<RiskData> | null }) {
   const zh = locale === "zh";
-  if (!risk || risk.nav == null) {
-    return <div className="text-center py-8 text-gray-500 text-sm">{zh ? "风险数据加载中..." : "Loading risk data..."}</div>;
-  }
+  if (risk?.nav == null) return <p role="alert">{zh ? "风险数据不可用，请刷新。" : "Risk data unavailable. Refresh."}</p>;
+
   const finBrokers = (risk.brokers || []).filter((b) => b.financing > 0);
   const fxCols = [-0.10, -0.05, 0.0, 0.05];
   const eqRows = [0.0, -0.10, -0.20, -0.30, -0.40];
@@ -1198,9 +1135,11 @@ function SustainabilitySection({ locale }: { locale: string }) {
   const [snaps, setSnaps] = useState<Snapshot[]>([]);
   const [navHist, setNavHist] = useState<NavHistoryPoint[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     Promise.all([getAllFlows(500), getSnapshots(3660), getNavHistory()])
       .then(([f, s, n]) => { setFlows(f); setSnaps(pricedSnapshots(s)); setNavHist(n); })
+      .catch(() => setFailed(true))
       .finally(() => setLoaded(true));
   }, []);
 
@@ -1267,6 +1206,7 @@ function SustainabilitySection({ locale }: { locale: string }) {
     const curYear = bookDate().slice(0, 4);
     let baseIdx = 0;
     for (let i = 0; i < pts.length && pts[i].date.slice(0, 4) < curYear; i++) baseIdx = i;
+    if (pts[baseIdx].date < openingDate(Number(curYear))) return null;
     const cumRecent = (pts[pts.length - 1].val / pts[baseIdx].val - 1) * 100;
     const cumStart = pts[baseIdx].date;
     let longRun: number | null = null;
@@ -1377,6 +1317,7 @@ function SustainabilitySection({ locale }: { locale: string }) {
     return m >= 1200 ? null : m / 12;
   })();
 
+  if (failed) return <p role="status">{zh ? "现金流或净值历史加载失败，暂不计算。" : "Cash flow or NAV history unavailable."}</p>;
   if (!loaded) return <div className="text-center py-8 text-gray-500 text-sm">{zh ? "加载中..." : "Loading..."}</div>;
 
   const note = zh
@@ -1411,7 +1352,7 @@ function SustainabilitySection({ locale }: { locale: string }) {
           { label: zh ? "预期年化收益 %" : "Expected return %", v: retStr, set: setRetStr,
             sub: realized ? (zh
               ? `实测：${realized.longRun != null ? `长期年化 ${realized.longRun.toFixed(1)}%（自${realized.longRunStart?.slice(0, 7) || ""}）· ` : ""}今年以来累计 ${realized.cumRecent >= 0 ? "+" : ""}${realized.cumRecent.toFixed(1)}%（自${realized.cumStart?.slice(5) || ""}，未年化）`
-              : `realized: ${realized.longRun != null ? `long-run CAGR ${realized.longRun.toFixed(1)}% · ` : ""}YTD +${realized.cumRecent.toFixed(1)}% since ${realized.cumStart} (not annualized)`) : undefined },
+              : `realized: ${realized.longRun != null ? `long-run CAGR ${realized.longRun.toFixed(1)}% · ` : ""}YTD ${pnlSign(realized.cumRecent, 1)}% since ${realized.cumStart} (not annualized)`) : undefined },
           { label: zh ? "年化波动 %" : "Volatility %", v: volStr, set: setVolStr,
             sub: realized ? (zh ? `实测 ${realized.vol.toFixed(1)}%` : `realized ${realized.vol.toFixed(1)}%`) : undefined },
           { label: zh ? "通胀 %" : "Inflation %", v: inflStr, set: setInflStr,
@@ -1551,26 +1492,29 @@ function SustainabilitySection({ locale }: { locale: string }) {
 // Performance & Risk Analytics
 // ══════════════════════════════════════════
 
-function PerformanceSection({ locale, hideChart, hideRisk, liveUnitNav, liveNetAssets }: {
+function PerformanceSection({ locale, hideChart, hideRisk, liveUnitNav, liveNetAssets, liveCapital }: {
   locale: string; hideChart?: boolean; hideRisk?: boolean;
   /** Intraday unit-NAV estimate + live net assets from the summary payload.
       When today has no official snapshot yet, the performance chart gets a
       synthetic "today" point (盘中估值) — replaced by the real snapshot at
       the next 06:10 run. Heatmap/risk keep official snapshots only. */
-  liveUnitNav?: number | null; liveNetAssets?: number | null;
+  liveUnitNav?: number | null; liveNetAssets?: number | null; liveCapital: number;
 }) {
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
   const [navHistory, setNavHistory] = useState<NavHistoryPoint[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     Promise.all([getSnapshots(3660), getNavHistory()])
       .then(([s, n]) => { setSnapshots(pricedSnapshots(s)); setNavHistory(n); })
+      .catch(() => setFailed(true))
       .finally(() => setLoading(false));
   }, []);
 
   if (loading) return <div className="text-center py-4 text-gray-500 text-sm">{locale === "zh" ? "加载中..." : "Loading..."}</div>;
 
+  if (failed) return <p role="status">{locale === "zh" ? "无法加载快照或历史净值，请检查本机后端。" : "Could not load snapshots or NAV history. Check the local backend."}</p>;
   // Extend navHistory with recent snapshots (after last nav_history date)
   const navSorted = (() => {
     const sorted = [...navHistory].sort((a, b) => a.date.localeCompare(b.date));
@@ -1595,15 +1539,8 @@ function PerformanceSection({ locale, hideChart, hideRisk, liveUnitNav, liveNetA
 
   const snapshotsSorted = [...snapshots].sort((a, b) => a.date.localeCompare(b.date));
 
-  // Chart-only live extension (盘中估值): if today has no official snapshot
-  // yet, append a "today" point; if today's snapshot exists (06:10 run,
-  // priced at yesterday's close), replace its value with the live estimate
-  // so the curve tracks the current session either way. Next morning's
-  // snapshot restores the official value. Local date (not UTC) — snapshots
-  // are Beijing-dated and an evening session would otherwise lag a day.
-  // Divergence gate: with markets closed the estimate equals the official
-  // value — skip the live point then, so weekends don't grow a flat tail
-  // dated on non-trading days and the 盘中 note only shows mid-session.
+  // Live estimates only extend the chart beyond the last priced close.
+  // Keep the official point intact even during a same-day refresh.
   const today = bookDate();
   const lastSnap = snapshotsSorted[snapshotsSorted.length - 1];
   const lastSnapVal = lastSnap
@@ -1611,17 +1548,17 @@ function PerformanceSection({ locale, hideChart, hideRisk, liveUnitNav, liveNetA
        : (lastSnap.capital && lastSnap.capital > 0 && lastSnap.net_assets != null
           ? lastSnap.net_assets / lastSnap.capital : null))
     : null;
-  const hasLive = !!(liveUnitNav && liveNetAssets && lastSnap && today >= lastSnap.date
-    && lastSnapVal != null && Math.abs(liveUnitNav - lastSnapVal) >= 0.0001);
+  const hasLive = !!(liveUnitNav && liveNetAssets && lastSnap && today > lastSnap.date
+    && lastSnapVal != null && (Math.abs(liveUnitNav - lastSnapVal) >= 0.0001 || liveCapital !== lastSnap.capital));
   const chartSnapshots = hasLive
-    ? [...snapshotsSorted.slice(0, today === lastSnap.date ? -1 : undefined),
-       { ...lastSnap, date: today, unit_nav: liveUnitNav!, net_assets: liveNetAssets! }]
+    ? [...snapshotsSorted,
+       { ...lastSnap, date: today, unit_nav: liveUnitNav!, net_assets: liveNetAssets!, capital: liveCapital }]
     : snapshotsSorted;
   const chartNav = hasLive
     ? (() => {
         const base = navSorted[navSorted.length - 1]?.date === today
           ? navSorted.slice(0, -1) : navSorted;
-        const cap = lastSnap.capital ?? base[base.length - 1]?.capital_invested ?? 0;
+        const cap = liveCapital;
         return [...base, {
           date: today,
           net_asset_value: liveNetAssets!,
@@ -1684,10 +1621,7 @@ function PerformanceSection({ locale, hideChart, hideRisk, liveUnitNav, liveNetA
   const pnlLost = maxDrawdown * ddPeakNa;
 
   // Daily-era stats (higher-moment metrics need uniform intervals)
-  const dailyReturns: number[] = [];
-  for (let i = 1; i < riskPts.length; i++) {
-    if (riskPts[i - 1].val > 0) dailyReturns.push(riskPts[i].val / riskPts[i - 1].val - 1);
-  }
+  const dailyReturns = dailyReturnsFor(riskPts);
   const avgReturn = dailyReturns.length > 0 ? dailyReturns.reduce((s, r) => s + r, 0) / dailyReturns.length : 0;
   const variance = dailyReturns.length > 1 ? dailyReturns.reduce((s, r) => s + (r - avgReturn) ** 2, 0) / (dailyReturns.length - 1) : 0;
   const dailyVol = Math.sqrt(variance);
@@ -1889,7 +1823,7 @@ function PerformanceChart({ navHistory, snapshots = [], locale, liveLast }: {
   const setShowBenchmarks = (b: boolean) => { setShowBenchmarksRaw(b); try { localStorage.setItem("vs_perf_bench", b ? "1" : "0"); } catch { /* ignore */ } };
   const [benchmark, setBenchmark] = useState<{start: string; data: Record<string, BenchmarkPoint[]>} | null>(null);
   const earliest = navHistory[0]?.date;
-  const benchData: Record<string, BenchmarkPoint[]> = benchmark?.start === earliest ? benchmark?.data ?? {} : {};
+  const benchData: Record<string, BenchmarkPoint[]> = showBenchmarks && benchmark?.start === earliest ? benchmark?.data ?? {} : {};
   const benchLoading = showBenchmarks && !!earliest && benchmark?.start !== earliest;
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const svgRef = React.useRef<SVGSVGElement>(null);
@@ -1985,9 +1919,10 @@ function PerformanceChart({ navHistory, snapshots = [], locale, liveLast }: {
     for (const [name, points] of Object.entries(benchData)) {
       // base = last close on/before the portfolio's start (10-day lead-in
       // from the endpoint) — first-close-after swallowed a session
-      const lead = points.filter((p) => p.date <= startDate);
-      const after = points.filter((p) => p.date > startDate && p.date <= endDate);
-      const base = lead.length ? lead[lead.length - 1].close : after[0]?.close;
+      const valid = usableCloses(points);
+      const lead = valid.filter((p) => p.date <= startDate);
+      const after = valid.filter((p) => p.date > startDate && p.date <= endDate);
+      const base = lead.length ? lead[lead.length - 1].close : null;
       if (!base || base <= 0 || after.length < 1) continue;
       benchIndexed[name] = [
         { date: startDate, indexed: 100 },
@@ -2018,10 +1953,14 @@ function PerformanceChart({ navHistory, snapshots = [], locale, liveLast }: {
     // Alpha
     const portRet = portIndexed[portIndexed.length - 1].indexed - 100;
     const alphas: string[] = [];
-    for (const [name, pts] of Object.entries(benchIndexed)) {
-      const benchRet = pts[pts.length - 1].indexed - 100;
-      const alpha = portRet - benchRet;
-      alphas.push(`vs ${name}: ${alpha > 0 ? "+" : ""}${alpha.toFixed(1)}%`);
+    const official = portIndexed
+      .filter(p => !liveLast || p.date !== snapshots[snapshots.length - 1]?.date)
+      .map(p => ({ date: p.date, val: p.indexed }));
+    for (const name of Object.keys(benchIndexed)) {
+      const match = benchmarkWindow(official, benchData[name]);
+      if (!match) continue;
+      const alpha = match.diff;
+      alphas.push("vs " + name + " " + (alpha > 0 ? "+" : "") + alpha.toFixed(1) + " pp (" + match.date + ")");
     }
 
     // Benchmark freshness. A feed that stops updating just draws a shorter
@@ -2038,8 +1977,7 @@ function PerformanceChart({ navHistory, snapshots = [], locale, liveLast }: {
       .filter((b) => b.last && b.days > 3);
     // The endpoint serves four series; fewer means one failed to fetch and was
     // too stale to fall back on.
-    const benchCount = Object.keys(benchData).length;
-    const benchMissing = showBenchmarks && !benchLoading && benchCount > 0 && benchCount < 4;
+    const benchMissing = showBenchmarks && !benchLoading && alphas.length < 4;
 
     return (
       <>
@@ -2048,7 +1986,7 @@ function PerformanceChart({ navHistory, snapshots = [], locale, liveLast }: {
             ? "起点为 100。份额净值启用前使用净资产与本金的比值估算。基准统一折算人民币，价格指数不含股息。"
             : "* Unit-NAV curve (base=100): TWR unit NAV from T0, NAV/Capital ratio before — flow-adjusted\n* Benchmarks (toggle) converted to CNY to match the portfolio's denomination; price indices, ex-dividends")
             + (liveLast
-              ? (locale === "zh" ? "\n* 末端空心点为实时估算（各市场最新可得行情，随刷新变动），次日快照落定为官方净值" : "\n* Hollow end-dot is the live estimate (latest available prices per market, moves with refresh); the next daily snapshot makes it official")
+              ? (locale === "zh" ? "\n* 空心点为实时估算，超额收益只比较正式收盘净值" : "\n* The hollow point is a live estimate. Excess returns use official closes only.")
               : "")}>
           {locale === "zh" ? "业绩走势" : "Performance"}
         </SectionTitle>
@@ -2070,12 +2008,12 @@ function PerformanceChart({ navHistory, snapshots = [], locale, liveLast }: {
         {(benchLag.length > 0 || benchMissing) && (
           <div className="text-[10px] text-amber-600 dark:text-amber-500 mb-2"
             title={locale === "zh"
-              ? "基准行情来自 Yahoo：抓取失败或该市场休市时，序列停在最后一个收盘日，曲线末端比组合短，vs 基准的 alpha 也只算到那一天"
-              : "Benchmarks come from Yahoo: on a failed fetch or a market holiday the series stops at its last close, so its line ends short and the alpha above only covers up to that day"}>
-            ⚠ {locale === "zh" ? "基准数据延迟：" : "Benchmark feeds behind: "}
+              ? "组合与基准按共同收盘日比较，排除盘中估算。缺少期初价格或共同收盘日时暂不计算超额收益。"
+              : "Excess returns use official closes only. They require a starting price and a later shared close."}>
+            ⚠ {locale === "zh" ? "基准提示 · " : "Benchmarks · "}
             {benchLag.map((b) => `${b.name} ${locale === "zh" ? "至" : "to"} ${b.last?.slice(5)}（${b.days}${locale === "zh" ? "天" : "d"}）`).join(locale === "zh" ? "、" : ", ")}
             {benchMissing && (benchLag.length ? (locale === "zh" ? "；" : "; ") : "")}
-            {benchMissing && (locale === "zh" ? "另有基准未返回数据" : "another benchmark returned no data")}
+            {benchMissing && (locale === "zh" ? "部分基准暂无可比区间" : "Some benchmarks lack a comparable period")}
           </div>
         )}
         <div className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-4 mb-2">
@@ -2168,7 +2106,7 @@ function PerformanceChart({ navHistory, snapshots = [], locale, liveLast }: {
           </div>
           {alphas.length > 0 && (
             <div className="text-[10px] font-mono text-gray-400 mt-1">
-              {locale === "zh" ? "超额收益 (Alpha)" : "Alpha (excess return)"}: {alphas.join(" · ")}
+              {locale === "zh" ? "超额收益（共同收盘日）" : "Excess return at shared close"}: {alphas.join(" · ")}
             </div>
           )}
         </div>
@@ -2323,7 +2261,7 @@ function ReturnAttribution({ holdings, closedTrades, dividends = {}, locale, dat
   const tabDef = useMemo(() => {
     const zh = locale === "zh";
     const tabs: { key: string; label: string; pnlKey: string }[] = [];
-    const hasDaily = holdings.some((h) => h.daily_pnl_cny != null);
+    const hasDaily = !!data.daily_closed?.some(h => h.daily_pnl_cny != null) || holdings.some((h) => h.daily_pnl_cny != null);
     const hasYtd = !data.summary.ytd_missing && !data.summary.year_gap &&
       (holdings.some((h) => h.ytd_pnl_cny != null) || Object.keys(data.ytd_realized_by_market ?? {}).length > 0);
     if (hasDaily) tabs.push({ key: "daily", label: zh ? "当日" : "Daily P&L", pnlKey: "daily_pnl_cny" });
@@ -2358,6 +2296,9 @@ function ReturnAttribution({ holdings, closedTrades, dividends = {}, locale, dat
       for (const h of holdings) {
         const val = (h as unknown as Record<string, number | null>)[activeTabDef.pnlKey] ?? 0;
         map[h.market] = (map[h.market] || 0) + (val as number);
+      }
+      if (activeTabDef.key === "daily") {
+        for (const h of data.daily_closed ?? []) map[h.market] = (map[h.market] ?? 0) + (h.daily_pnl_cny ?? 0);
       }
       if (activeTabDef.key === "ytd") {
         for (const [m, pnl] of Object.entries(data.ytd_realized_by_market ?? {}))
@@ -2402,6 +2343,12 @@ function ReturnAttribution({ holdings, closedTrades, dividends = {}, locale, dat
       for (const [tk, pnl] of Object.entries(data.ytd_realized_by_ticker ?? {})) {
         if (!map[tk]) map[tk] = { name: nameOf.get(tk) ?? tk, pnl: 0 };
         map[tk].pnl += pnl;
+      }
+    }
+    if (activeTabDef.key === "daily") {
+      for (const h of data.daily_closed ?? []) {
+        map[h.ticker] ??= { name: h.ticker, pnl: 0 };
+        map[h.ticker].pnl += h.daily_pnl_cny ?? 0;
       }
     }
     const sorted = Object.entries(map).sort((a, b) => b[1].pnl - a[1].pnl);
@@ -2459,15 +2406,8 @@ function ReturnAttribution({ holdings, closedTrades, dividends = {}, locale, dat
 // Net P&L Journal (Daily Snapshots)
 // ══════════════════════════════════════════
 
-function PnlJournal({ locale }: { locale: string }) {
-  const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => { getSnapshots(90).then(rows => setSnapshots(pricedSnapshots(rows))).finally(() => setLoading(false)); }, []);
-
-  if (loading || snapshots.length === 0) return null;
-
-
+function PnlJournal({ locale, snapshots }: { locale: string; snapshots: Snapshot[] }) {
+  if (!snapshots.length) return null;
 
   // Compute ΔNet P&L from snapshots
   type JournalRow = {
@@ -2495,9 +2435,9 @@ function PnlJournal({ locale }: { locale: string }) {
       const prevNa = prev.net_assets;
       const prevCap = prev.capital;
       const prevNetPnl = (prevNa != null && prevCap != null) ? prevNa - prevCap : prev.total_pnl_cny;
-      if (netPnl != null && prevNetPnl != null) {
+      if (prev.date === expectedClose(s.date) && netPnl != null && prevNetPnl != null) {
         deltaPnl = netPnl - prevNetPnl;
-        const denom = cap ?? prevNa ?? 1;
+        const denom = cap ?? prevNa ?? 0;
         deltaPnlPct = denom > 0 ? (deltaPnl / denom) * 100 : null;
       }
     }
@@ -2558,13 +2498,10 @@ function PnlJournal({ locale }: { locale: string }) {
 
 /** Dividend ledger journal — the fact record survives position closes, so
  *  this is where a closed position's lifetime dividends remain visible. */
-function DividendJournal({ locale }: { locale: string }) {
+function DividendJournal({ locale, ledger }: { locale: string; ledger: Partial<DividendLedger> | null }) {
   const zh = locale === "zh";
-  const [ledger, setLedger] = useState<Partial<DividendLedger> | null>(null);
   const [expanded, setExpanded] = useState(false);
-  useEffect(() => { getDividends().then(setLedger).catch(() => {}); }, []);
-
-  const rows = ledger?.rows || [];
+  const rows = useMemo(() => ledger?.rows ?? [], [ledger]);
   const typeLabel: Record<string, string> = zh
     ? { "Dividends": "分红", "Payment In Lieu Of Dividends": "代付分红", "Withholding Tax": "预扣税",
         "Broker Interest Paid": "利息支出", "Broker Interest Received": "利息收入" }
@@ -2655,14 +2592,9 @@ function DividendJournal({ locale }: { locale: string }) {
   );
 }
 
-function ClosedTradesSection({ locale }: { locale: string }) {
-  const [trades, setTrades] = useState<ClosedTrade[]>([]);
-  const [loading, setLoading] = useState(true);
+function ClosedTradesSection({ locale, trades }: { locale: string; trades: ClosedTrade[] }) {
   const [expanded, setExpanded] = useState(false);
-
-  useEffect(() => { getClosedTrades().then(setTrades).finally(() => setLoading(false)); }, []);
-
-  if (loading || trades.length === 0) return null;
+  if (!trades.length) return null;
 
   // Summary by (market, broker)
   const summary: Record<string, { count: number; pnl: number }> = {};
@@ -2956,7 +2888,7 @@ function OnboardingCard({ locale, onRefresh, onOpenPanel }: { locale: string; on
       }
       try { await triggerSnapshot(); } catch { /* daily scheduler covers it */ }
       onRefresh();
-    } catch (e) {
+    } catch {
       alert(zh ? "导入失败，请检查文件格式" : "Import failed. Check file format.");
     } finally {
       setImporting(false);
@@ -3107,193 +3039,6 @@ function OnboardingCard({ locale, onRefresh, onOpenPanel }: { locale: string; on
 // ══════════════════════════════════════════
 // Setup Tips Banner — shown after import, dismissible
 // ══════════════════════════════════════════
-
-const RECON_AUTO_KINDS = ["cash", "cost", "missing_tracker", "qty", "missing_ibkr"];
-
-const reconBtnLabel = (kind: string, zh: boolean) =>
-  kind === "missing_tracker" ? (zh ? "建仓入账" : "Add position")
-    : kind === "missing_ibkr" ? (zh ? "清仓入账" : "Book close")
-    : kind === "qty" ? (zh ? "同步买卖" : "Sync trade")
-    : zh ? "对齐" : "Apply";
-
-function IbkrReconBanner({ recon, locale, onApplied }: {
-  recon: IbkrRecon; locale: string;
-  onApplied: (next: Partial<IbkrRecon> | null) => void;
-}) {
-  const zh = locale === "zh";
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null); // "kind:ticker" or "all"
-  const [applyError, setApplyError] = useState<string | null>(null);
-  const ignoredCount = recon.ignored || 0;
-  const costNotes = recon.cost_notes || [];
-  const clearAndRefresh = async () => {
-    try {
-      await clearIbkrReconIgnores();
-      const next = await getIbkrRecon().catch(() => null);
-      onApplied(next && next.diffs && (next.diffs.length > 0 || (next.ignored || 0) > 0 || (next.cost_notes?.length || 0) > 0) ? next : null);
-    } catch { /* ignore */ }
-  };
-  if (recon.unavailable) {
-    return (
-      <div className="mb-3 px-4 py-1.5 text-xs text-gray-400 flex items-center gap-2">
-        <span>⚠</span>
-        <span>
-          {zh
-            ? "盈透对账暂不可用（IBKR 网关维护中，通常北京时间上午；页面刷新会自动重试）"
-            : "IBKR recon unavailable (gateway maintenance window; retries on next page load)"}
-        </span>
-      </div>
-    );
-  }
-  // Recon ran against the last cached statement because the gateway is down
-  // — the data is still yesterday's EOD either way, so just annotate it
-  const staleNote = recon.stale && recon.fetched_at
-    ? (zh ? `，缓存于 ${recon.fetched_at}` : `, cached ${recon.fetched_at}`)
-    : "";
-  if (!recon.diffs || (recon.diffs.length === 0 && ignoredCount === 0 && costNotes.length === 0)) return null;
-  if (recon.diffs.length === 0) {
-    // reconciled — quiet line; cost-basis convention gaps expandable
-    return (
-      <div className="mb-3 px-4 py-1.5 text-xs text-gray-400">
-        <div className="flex items-center gap-2">
-          <span>✓</span>
-          <span>
-            {zh
-              ? `盈透对账一致（报表日 ${recon.report_date}${staleNote}${ignoredCount ? `，${ignoredCount} 项已忽略` : ""}${costNotes.length ? `，${costNotes.length} 项成本口径差异仅供参考` : ""}）`
-              : `IBKR reconciled (${recon.report_date}${staleNote}${ignoredCount ? `, ${ignoredCount} ignored` : ""}${costNotes.length ? `, ${costNotes.length} cost-basis notes` : ""})`}
-          </span>
-          {costNotes.length > 0 && (
-            <button onClick={() => setOpen(!open)} className="underline hover:text-gray-600">{open ? (zh ? "收起" : "hide") : (zh ? "查看" : "view")}</button>
-          )}
-          {ignoredCount > 0 && (
-            <button onClick={clearAndRefresh} className="underline hover:text-gray-600">{zh ? "恢复已忽略项" : "unhide ignored"}</button>
-          )}
-        </div>
-        {open && costNotes.length > 0 && (
-          <div className="mt-1 pl-6 space-y-0.5 font-mono">
-            {costNotes.map((d, i) => (
-              <div key={i}>{d.ticker}: tracker {d.tracker} vs Flex批次 {d.ibkr}</div>
-            ))}
-            <div className="font-sans text-[10px] text-gray-400">
-              {zh
-                ? "Flex 报的是税务批次成本（FIFO），部分卖出/资本性分红后与 TWS 平均成本永久分叉——不是数据错误，无需处理。"
-                : "Flex carries tax-lot (FIFO) basis, which diverges from TWS average cost after partial sells — informational, no action needed."}
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
-  const autoDiffs = recon.diffs.filter((d) => RECON_AUTO_KINDS.includes(d.kind));
-
-  const refresh = async () => {
-    const next = await getIbkrRecon().catch(() => null);
-    onApplied(next && next.diffs && (next.diffs.length > 0 || (next.ignored || 0) > 0 || (next.cost_notes?.length || 0) > 0) ? next : null);
-  };
-
-  const apply = async (items: { kind: string; ticker: string }[], busyKey: string) => {
-    setBusy(busyKey); setApplyError(null);
-    try {
-      const res = await applyIbkrRecon(items);
-      if (res.skipped?.length) {
-        setApplyError(zh
-          ? `${res.skipped.length} 项未应用（${res.skipped.map((s) => s.ticker).join("、")}），请在管理面板手动处理`
-          : `${res.skipped.length} item(s) skipped (${res.skipped.map((s) => s.ticker).join(", ")}) — apply manually via the Manage panel`);
-      }
-      await refresh();
-    } catch (e: unknown) {
-      setApplyError(e instanceof Error ? e.message : zh ? "应用失败" : "Apply failed");
-    } finally { setBusy(null); }
-  };
-
-  const ignore = async (items: { kind: string; ticker: string }[], busyKey: string) => {
-    setBusy(busyKey); setApplyError(null);
-    try {
-      await ignoreIbkrRecon(items);
-      await refresh();
-    } catch (e: unknown) {
-      setApplyError(e instanceof Error ? e.message : zh ? "忽略失败" : "Ignore failed");
-    } finally { setBusy(null); }
-  };
-
-  return (
-    <div className="mb-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 px-4 py-2 text-sm">
-      <button onClick={() => setOpen(!open)} className="w-full text-left flex items-center gap-2">
-        <span>🔄</span>
-        <span className="text-amber-800 dark:text-amber-300 font-medium">
-          {zh
-            ? `盈透对账：${recon.diffs.length} 项差异待确认（报表日 ${recon.report_date}${staleNote}）`
-            : `IBKR recon: ${recon.diffs.length} difference(s), statement ${recon.report_date}${staleNote}`}
-        </span>
-        <span className="ml-auto text-amber-600 dark:text-amber-400 text-xs">{open ? (zh ? "收起 ▲" : "Hide ▲") : (zh ? "查看 ▼" : "View ▼")}</span>
-      </button>
-      {open && (
-        <div className="mt-2 space-y-1 text-xs text-amber-900 dark:text-amber-200">
-          {recon.diffs.map((d, i) => (
-            <div key={i} className="flex flex-wrap items-center gap-x-2">
-              <span className="font-mono font-medium">{d.ticker}</span>
-              <span>{d.note}</span>
-              {(d.kind === "qty" || d.kind === "cost" || d.kind === "cash") && (
-                <span className="font-mono">tracker {d.tracker} → IBKR {d.ibkr}</span>
-              )}
-              {RECON_AUTO_KINDS.includes(d.kind) && (
-                <button
-                  onClick={() => apply([{ kind: d.kind, ticker: d.ticker }], `${d.kind}:${d.ticker}`)}
-                  disabled={busy !== null}
-                  className="px-1.5 py-0.5 rounded border border-amber-400 dark:border-amber-600 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-800/40 disabled:opacity-50"
-                >
-                  {busy === `${d.kind}:${d.ticker}` ? "…" : reconBtnLabel(d.kind, zh)}
-                </button>
-              )}
-              <button
-                onClick={() => ignore([{ kind: d.kind, ticker: d.ticker }], `ig:${d.kind}:${d.ticker}`)}
-                disabled={busy !== null}
-                title={zh ? "已知的口径差异（如转仓保留原始成本），钉在当前双方数值上——任一侧变动会重新出现" : "Known intentional diff — pinned to both sides' values; reappears if either moves"}
-                className="px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600 text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800/40 disabled:opacity-50"
-              >
-                {busy === `ig:${d.kind}:${d.ticker}` ? "…" : zh ? "忽略" : "Ignore"}
-              </button>
-            </div>
-          ))}
-          {costNotes.length > 0 && (
-            <div className="pt-1 text-gray-400 space-y-0.5">
-              <div className="text-[10px] uppercase">{zh ? "成本口径参考（不需处理）" : "Cost-basis notes (no action)"}</div>
-              {costNotes.map((d, i) => (
-                <div key={i} className="font-mono">{d.ticker}: tracker {d.tracker} vs Flex批次 {d.ibkr}</div>
-              ))}
-            </div>
-          )}
-          {applyError && (
-            <div className="pt-1 text-red-600 dark:text-red-400">{applyError}</div>
-          )}
-          <div className="pt-1 flex flex-wrap items-center gap-2 text-amber-600 dark:text-amber-400">
-            {autoDiffs.length > 1 && (
-              <button
-                onClick={() => apply(autoDiffs.map((d) => ({ kind: d.kind, ticker: d.ticker })), "all")}
-                disabled={busy !== null}
-                className="px-2 py-0.5 rounded border border-amber-400 dark:border-amber-600 font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-800/40 disabled:opacity-50"
-              >
-                {busy === "all"
-                  ? (zh ? "应用中…" : "Applying…")
-                  : zh ? `一键应用全部可自动项（${autoDiffs.length} 项）` : `Apply all auto-appliable diffs (${autoDiffs.length})`}
-              </button>
-            )}
-            <span>
-              {zh
-                ? "全部差异均可一键入账：现金/成本照抄盈透；新持仓自动建仓；买入照抄新均价；卖出/清仓按报表成交明细自动记已实现盈亏（与「交易」页同一套归因逻辑）。刻意保留的口径差（如转仓原始成本）用「忽略」挂白名单。"
-                : "Everything is one-click: cash/cost copy IBKR; new positions are created; buys copy the new average; sells/closes book realized P&L from actual fills. Use Ignore for intentional convention diffs (e.g. transfer-in costs)."}
-            </span>
-            {ignoredCount > 0 && (
-              <button onClick={clearAndRefresh} className="underline">
-                {zh ? `另有 ${ignoredCount} 项已忽略 · 恢复显示` : `${ignoredCount} ignored · show`}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
 
 function SetupTipsBanner({ locale, data, onOpenPanel }: {
   locale: string; data: PortfolioData;
@@ -3461,7 +3206,6 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
   const [acctHkConnect, setAcctHkConnect] = useState(false);
   const [acctDeposit, setAcctDeposit] = useState("");
   const [acctFx, setAcctFx] = useState("1.0");
-  const [depositAction, setDepositAction] = useState<"update" | "add">("update");
   const [depositDate, setDepositDate] = useState("");
   // Cash-flow entry (TWR unit engine consumes dated flows)
   const [flowDirection, setFlowDirection] = useState<"in" | "out">("in");
@@ -3549,13 +3293,6 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
     } catch { setMsg("❌ Error"); } finally { setSaving(false); }
   }
 
-  async function handleDelete(ticker: string, broker: string) {
-    if (!confirm(zh
-      ? `确认删除 ${ticker} (${broker})？此操作不可恢复。\n\n⚠️ 删除不会记录已实现盈亏——如果是清仓，请改用「部分卖出」标签页（卖出全部数量），否则收益会从统计中消失。`
-      : `Confirm delete ${ticker} (${broker})? This cannot be undone.\n\n⚠️ Deleting books NO realized P&L — if you sold out, use the "Close" tab (sell the full quantity) instead, or the gains vanish from your stats.`)) return;
-    try { await deletePosition(ticker, broker); onRefresh(); setMsg("✅ Deleted"); } catch { setMsg("❌ Error"); }
-  }
-
   const filteredPositions = useMemo(() => {
     if (!posSearch) return holdings;
     const q = posSearch.toLowerCase();
@@ -3576,11 +3313,12 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
     const qty = parseFloat(closeQty) || 0;
     const sellPrice = parseFloat(closePrice) || 0;
     const costPrice = closeTarget.cost_price;
-    const pnl = (sellPrice - costPrice) * qty;
-    const rate = data?.fx?.[closeTarget.currency] || 1.0;
+    const pnl = (sellPrice - costPrice) * qty - (parseFloat(closeFee) || 0);
+    const rate = data?.fx?.[closeTarget.currency];
+    if (!rate) return null;
     const pnlCny = pnl * rate;
     return { pnl, pnlCny, currency: closeTarget.currency, qty, sellPrice, costPrice };
-  }, [closeTarget, closeQty, closePrice, data]);
+  }, [closeTarget, closeQty, closePrice, closeFee, data]);
 
   // Per-broker cost convention ('diluted' default | 'average'). Used to steer
   // partial-sell / edit workflows to the right entry point per account.
@@ -3635,8 +3373,10 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
     // market values are Chinese labels ("港股"), not ISO-ish codes
     const isHkConnect = closeTarget.market === "港股"
       && !!acctSettings.find((s) => s.broker === closeTarget.broker)?.hk_connect;
+    const rate = data?.fx?.[cur];
+    if (!rate) { setMsg(zh ? "缺少汇率，无法入账" : "FX rate required"); return; }
     if (isHkConnect && cur !== "CNY") {
-      outlay = outlay * (data?.fx?.[cur] || 1.0);
+      outlay *= rate;
       cur = "CNY";
     }
     const msg = zh
@@ -3682,8 +3422,10 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
     let cur = newCurrency;
     const isHkConnect = newMarket === "港股"
       && !!acctSettings.find((s) => s.broker === newBroker)?.hk_connect;
+    const rate = data?.fx?.[cur];
+    if (!rate) { setMsg(zh ? "缺少汇率，无法入账" : "FX rate required"); return; }
     if (isHkConnect && cur !== "CNY") {
-      outlay = outlay * (data?.fx?.[cur] || 1.0);
+      outlay *= rate;
       cur = "CNY";
     }
     const confirmMsg = zh
@@ -3712,7 +3454,8 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
     const isHkConnect = closeTarget.market === "港股"
       && !!acctSettings.find((s) => s.broker === closeTarget.broker)?.hk_connect;
     if (isHkConnect && cur !== "CNY") {
-      const rate = data?.fx?.[cur] || 1.0;
+      const rate = data?.fx?.[cur];
+      if (!rate) throw new Error("FX rate required");
       proceeds = proceeds * rate;
       cur = "CNY";
     }
@@ -3779,7 +3522,7 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
     if (!confirm(confirmMsg)) return;
     setSaving(true);
     try {
-      await submitSale(closeTarget, qty, closePnl.sellPrice);
+      await submitSale(closeTarget, qty, closePnl.sellPrice, parseFloat(closeFee) || 0);
       setCloseTarget(null); setCloseSearch("");
       setMsg(`✅ ${zh ? "已平仓" : "Closed"}`); onRefresh();
     } catch { setMsg(zh ? "交易未确认，请先刷新并核对持仓和现金，再决定是否重试。" : "Trade unconfirmed. Refresh and check positions and cash before retrying."); } finally { setSaving(false); }
@@ -3836,7 +3579,11 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
         : "Date is required — TWR unit accounting needs the exact flow date");
       return false;
     }
-    const fx = flowCurrency === "CNY" ? 1.0 : parseFloat(acctFx) || 1.0;
+    const fx = flowCurrency === "CNY" ? 1 : parseFloat(acctFx);
+    if (!Number.isFinite(fx) || fx <= 0) {
+      setMsg(zh ? "请填写实际汇率" : "Enter the actual FX rate");
+      return false;
+    }
     const sign = flowDirection === "in" ? 1 : -1;
     await addDepositRecord({
       broker,
@@ -3864,7 +3611,7 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
       setAcctSettings(await getAccountSettings());
       setAcctBroker(""); setNewAcctName(""); setIsNewAcct(false);
       setAcctDeposit(""); setAcctFx("1.0"); setAcctMode("cost"); setAcctCostMethod("diluted");
-      setDepositAction("update"); setDepositDate(""); setDepositNotes("");
+      setDepositDate(""); setDepositNotes("");
       setFlowDirection("in"); setFlowCurrency("CNY"); setFlowUpdateCash(true);
       if (expandedBroker) {
         setDepositHistory(await getDepositHistory(expandedBroker));
@@ -3929,13 +3676,6 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
     acctSettings.forEach((s) => names.add(s.broker));
     return [...names].sort();
   }, [holdings, acctSettings]);
-
-  // ── Existing mode for the selected account (prevents mode conflicts) ──
-  const existingMode = useMemo(() => {
-    if (!acctBroker) return null;
-    const s = acctSettings.find((s) => s.broker === acctBroker);
-    return s ? (s.capital_mode as "cost" | "deposit") : null;
-  }, [acctBroker, acctSettings]);
 
   if (!open) return null;
 
@@ -4174,6 +3914,11 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
                     </div>
                   </div>
 
+                  {!dilutedPartial && <label className="block mb-3 text-[10px] text-gray-500">
+                    {zh ? "卖出手续费（选填）" : "Sale fees (optional)"}
+                    <input className={inputCls} inputMode="decimal" placeholder="0"
+                      value={closeFee} onChange={(e) => setCloseFee(e.target.value)} />
+                  </label>}
                   {/* P&L preview */}
                   {closePnl && closePnl.qty > 0 && closePnl.sellPrice > 0 && (
                     <div className="mb-3 p-2 rounded bg-white dark:bg-gray-950 border border-gray-200 dark:border-gray-700">
@@ -4347,7 +4092,7 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
               )}
               <FlowFields zh={zh} inputCls={inputCls}
                 flowDirection={flowDirection} setFlowDirection={setFlowDirection}
-                flowCurrency={flowCurrency} setFlowCurrency={setFlowCurrency}
+                flowCurrency={flowCurrency} setFlowCurrency={c => { setFlowCurrency(c); setAcctFx(c === "CNY" ? "1" : ""); }}
                 flowUpdateCash={flowUpdateCash} setFlowUpdateCash={setFlowUpdateCash}
                 depositDate={depositDate} setDepositDate={setDepositDate}
                 depositNotes={depositNotes} setDepositNotes={setDepositNotes}
@@ -4444,7 +4189,7 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
                               try { setDepositHistory(await getDepositHistory(s.broker)); } catch { setDepositHistory([]); }
                             }} className="text-gray-400 hover:text-gray-600 text-[10px]">{expandedBroker === s.broker ? "▼" : "▶"}</button>
                           )}
-                          <button onClick={() => { setAcctBroker(s.broker); setAcctMode(s.capital_mode as "cost" | "deposit"); setAcctCostMethod((s.cost_method as "diluted" | "average") || "diluted"); setAcctHkConnect(!!s.hk_connect); setAcctDeposit(s.deposit_cny > 0 ? String(s.deposit_cny) : ""); setAcctFx(String(s.deposit_fx)); setDepositAction("update"); }} className="text-blue-500 hover:text-blue-700">✎</button>
+                          <button onClick={() => { setAcctBroker(s.broker); setAcctMode(s.capital_mode as "cost" | "deposit"); setAcctCostMethod((s.cost_method as "diluted" | "average") || "diluted"); setAcctHkConnect(!!s.hk_connect); setAcctDeposit(s.deposit_cny > 0 ? String(s.deposit_cny) : ""); setAcctFx(String(s.deposit_fx)); }} className="text-blue-500 hover:text-blue-700">✎</button>
                           <button onClick={() => handleAcctDelete(s.broker)} className="text-red-400 hover:text-red-600">✕</button>
                         </div>
                       </div>
@@ -4529,7 +4274,6 @@ function DataPanel({ holdings, data, locale, onRefresh, open, onClose, editHoldi
                       } else {
                         setAcctMode("cost"); setAcctCostMethod("diluted"); setAcctHkConnect(false); setAcctDeposit(""); setAcctFx("1.0");
                       }
-                      setDepositAction("update");
                     }}>
                       <option value="">{zh ? "— 选择账户 —" : "— Select account —"}</option>
                       {knownAccounts.map((n) => {
@@ -4987,35 +4731,20 @@ export default function PortfolioPage() {
   const needsLogin = !authLoading && !user && !isLocal;
   const canLoad = isLocal || !!user;
 
-  const [updated, setUpdated] = useState("");
+  const requestId = React.useRef(0);
+  const retryAfter = React.useRef(0);
   const [available, setAvailable] = useState<boolean | null>(null);
   const [data, setData] = useState<PortfolioData | null>(null);
   const hasBook = !!data && (data.holdings.length > 0 || data.summary.has_records);
   const year = data?.summary.report_year ?? Number(bookDate().slice(0, 4));
-  useEffect(() => {
-    if (data) setUpdated(new Date().toLocaleString("sv-SE", {timeZone: "Asia/Shanghai"}).slice(0, 16));
-  }, [data]);
+  const updated = data?.summary.valued_at?.slice(0, 16).replace("T", " ");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelInitialTab, setPanelInitialTab] = useState<"edit" | "close" | "cash" | "flows" | "settings">("edit");
+  const [reconRevision, setReconRevision] = useState(0);
   const [ibkrRecon, setIbkrRecon] = useState<IbkrRecon | null>(null);
-  useEffect(() => {
-    if (!canLoad) return;
-    getIbkrRecon().then((r) => {
-      if (r && (r.unavailable || (r.diffs && (r.diffs.length > 0 || (r.ignored || 0) > 0 || (r.cost_notes?.length || 0) > 0)))) setIbkrRecon(r as IbkrRecon);
-    }).catch(() => {});
-  }, [canLoad]);
-  const [riskData, setRiskData] = useState<Partial<RiskData> | null>(null);
-  // Risk fetch waits for holdings so the price cache is already warm
-  useEffect(() => {
-    let current = true;
-    setRiskData(null);
-    if (data?.holdings.length) {
-      getRisk().then((r) => { if (current && r && r.nav != null) setRiskData(r); }).catch(() => {});
-    }
-    return () => { current = false; };
-  }, [data]);
+  const riskData = data?.risk ?? (hasBook ? {} : null);
   const [panelEditHolding, setPanelEditHolding] = useState<PortfolioHolding | null>(null);
   const [panelTradeTarget, setPanelTradeTarget] = useState<PortfolioHolding | null>(null);
   const [panelTradeDir, setPanelTradeDir] = useState<"buy" | "sell" | null>(null);
@@ -5029,34 +4758,57 @@ export default function PortfolioPage() {
   };
   const [portfolios, setPortfolios] = useState<PortfolioInfo[]>([]);
   const activePortfolio = portfolios.find((p) => p.active)?.name || "";
+  useEffect(() => {
+    let active = true;
+    setIbkrRecon(null);
+    if (!canLoad || !hasBook || !portfolios.length) return;
+    getIbkrRecon().then((r) => {
+      if (active && (r.unavailable || r.diffs)) setIbkrRecon(r as IbkrRecon);
+    }).catch(() => {
+      if (active) setIbkrRecon({unavailable: true, reason: "api_error"} as IbkrRecon);
+    });
+    return () => { active = false; };
+  }, [canLoad, hasBook, activePortfolio, portfolios.length, reconRevision]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [pageTab, setPageTab] = useState<"overview" | "holdings" | "performance" | "risk" | "trades" | "events">("overview");
 
 
   const load = useCallback(async (signal?: AbortSignal) => {
+    const id = ++requestId.current;
     try { setLoading(true); setError(null);
-      const [status, pList] = await Promise.all([getPortfolioStatus(signal), listPortfolios(signal)]);
-      if (signal?.aborted) return;
+      const pList = await listPortfolios(signal);
+      const status = await getPortfolioStatus(signal);
+      if (signal?.aborted || id !== requestId.current) return;
       setAvailable(status.available);
       setPortfolios(pList);
-      if (!status.available) { setLoading(false); return; }
+      if (!status.available) { setData(null); return; }
       const fresh = await getPortfolioHoldings(signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted || id !== requestId.current) return;
       setData(fresh);
       setRefreshKey(k => k + 1);
     } catch (e: unknown) {
-      if (e instanceof DOMException && e.name === "AbortError") return; // unmount — ignore
+      if (signal?.aborted || id !== requestId.current) return;
+      setData(null);
       setError(e instanceof Error ? e.message : "Failed to load");
     }
-    finally { if (!signal?.aborted) setLoading(false); }
+    finally { if (!signal?.aborted && id === requestId.current) setLoading(false); }
   }, []);
 
   // Silent refresh — only re-fetch holdings without full loading state (used by DataPanel after edits)
   const silentRefresh = useCallback(async () => {
+    const id = ++requestId.current;
     try {
-      setData(await getPortfolioHoldings());
-      setRefreshKey((k) => k + 1);
-    } catch { /* ignore */ }
+      const next = await getPortfolioHoldings();
+      if (id !== requestId.current) return;
+      setData(next);
+      setError(null);
+      setRefreshKey(k => k + 1);
+    } catch (err) {
+      if (id === requestId.current) {
+        setData(null);
+        setError(err instanceof Error ? err.message : "Refresh failed");
+      }
+    } finally { if (id === requestId.current) setLoading(false); }
   }, []);
 
   useEffect(() => {
@@ -5069,68 +4821,87 @@ export default function PortfolioPage() {
   useEffect(() => {
     if (!hasBook || panelOpen) return;
     let prev = bookDate();
-    let pending = !!data?.summary.year_gap;
     const check = () => {
       if (document.hidden) return;
       const next = bookDate();
-      const settled = pending && next.endsWith("-01-01") && new Date(Date.now() + 2*3600000).getUTCHours() === 0
-        && new Date().getUTCMinutes() >= 15;
+      const hour = new Date(Date.now() + 2*3600000).getUTCHours();
+      const settled = data?.summary.year_gap && next.endsWith("-01-01") && hour < 3
+        && !loading && Date.now() >= retryAfter.current;
       if (next !== prev || Number(next.slice(0, 4)) !== year || settled) {
         prev = next;
-        pending = false;
+        retryAfter.current = Date.now() + 5 * 60000;
         void load();
       }
     };
     const timer = window.setInterval(check, 60000);
     document.addEventListener("visibilitychange", check);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", check); };
-  }, [year, hasBook, panelOpen, load, data?.summary.year_gap]);
+  }, [year, hasBook, panelOpen, load, loading, data?.summary.year_gap]);
 
   const handleSwitchPortfolio = useCallback(async (name: string) => {
-    if (name === activePortfolio) return;
+    if (name === activePortfolio || loading || panelOpen) return;
+    ++requestId.current;
+    setLoading(true);
+    setData(null);
+    setIbkrRecon(null);
+    setAllClosedTrades([]);
+    setRealizedPnl(null);
+    setWeeklyPnl(null);
+    setDividendLedger(null);
+    setRecentCloses([]);
+    setWeeklyPct(null);
+    setPanelEditHolding(null);
+    setPanelTradeTarget(null);
+    setFabOpen(false);
     try {
-      setLoading(true);
-      await switchPortfolio(name);
-      setPortfolios((prev) => prev.map((p) => ({ ...p, active: p.name === name })));
-      setData(await getPortfolioHoldings());
-      setRefreshKey((k) => k + 1);
-    } catch (e: unknown) { setError(e instanceof Error ? e.message : "Switch failed"); }
-    finally { setLoading(false); }
-  }, [activePortfolio]);
+      const key = portfolios.find(p => p.name === name)?.key;
+      if (!key) throw new Error("无法确认账本，请刷新");
+      await switchPortfolio(name, key);
+      setPortfolios(prev => prev.map(p => ({...p, active: p.key === key})));
+      await silentRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Switch failed");
+      setLoading(false);
+    }
+  }, [activePortfolio, loading, panelOpen, portfolios, silentRefresh]);
 
   // ── Derived async state: snapshots + closed trades (single fetch on data change) ──
   const [weeklyPnl, setWeeklyPnl] = useState<number | null>(null);
   const [weeklyPct, setWeeklyPct] = useState<number | null>(null);
   const [weeklyLabel, setWeeklyLabel] = useState<string>("");
-  const [weeklyByMkt, setWeeklyByMkt] = useState<{ market: string; pnl: number; pct?: number }[]>([]);
   const [allClosedTrades, setAllClosedTrades] = useState<ClosedTrade[]>([]);
   const [realizedPnl, setRealizedPnl] = useState<number | null>(null);
-  const [dividendsByTicker, setDividendsByTicker] = useState<Record<string, { net_cny: number }>>({});
+  const [dividendLedger, setDividendLedger] = useState<Partial<DividendLedger> | null>(null);
+  const [recentCloses, setRecentCloses] = useState<Snapshot[]>([]);
+  const gaps = useMemo(() => missingCloses(recentCloses), [recentCloses]);
   const closedCount = allClosedTrades.length;
   useEffect(() => {
-    if (!canLoad) return;
-    getDividends().then((d) => { if (d && d.by_ticker) setDividendsByTicker(d.by_ticker); }).catch(() => {});
-  }, [refreshKey, canLoad]);
+    if (!canLoad || !hasBook) return;
+    let current = true;
+    getDividends().then(d => { if (current) setDividendLedger(d); })
+      .catch(() => { if (current) setDividendLedger(null); });
+    return () => { current = false; };
+  }, [refreshKey, canLoad, hasBook]);
 
   useEffect(() => {
     if (!data) return;
     const ac = new AbortController();
     const cancelled = () => ac.signal.aborted;
 
-    // Single consolidated fetch: snapshots(20) covers both weekly(14) and weeklyByMkt(20)
     const fetchDerived = async () => {
-      const [snaps, trades] = await Promise.all([getSnapshots(20, ac.signal), getClosedTrades(ac.signal)]);
+      const [snaps, trades] = await Promise.all([
+        getSnapshots(90, ac.signal).catch(() => []), getClosedTrades(ac.signal).catch(() => null),
+      ]);
       if (cancelled()) return;
 
       // ── Closed trades ──
-      setAllClosedTrades(trades);
-      setRealizedPnl(trades.reduce((s, t) => s + (t.realized_pnl_cny || 0), 0));
+      setAllClosedTrades(trades ?? []);
+      setRealizedPnl(trades?.every(t => t.realized_pnl_cny != null)
+        ? trades.reduce((s, t) => s + t.realized_pnl_cny!, 0) : null);
 
-      // ── "This Week" base = last Friday's CLOSE. A snapshot dated D prices
-      // D-1's close (the 06:10 run), so Friday's close lives in the
-      // SATURDAY-dated snapshot — cut off at Saturday, not Friday, or the
-      // week would silently start from Thursday's close. ──
-      const sorted = [...snaps].sort((a, b) => a.date.localeCompare(b.date));
+      // Use economic dates for both scheduled and onboarding observations.
+      const sorted = pricedSnapshots(snaps);
+      setRecentCloses(sorted);
       const bjNow = new Date(bookDate());
       const dow = bjNow.getUTCDay();
       // On Sat/Sun the week just ended, so the base is the Friday BEFORE it
@@ -5138,16 +4909,14 @@ export default function PortfolioPage() {
       // zero days wide and just measure live-quote drift off Friday's close.
       const daysBack = dow === 0 ? 9 : dow === 6 ? 8 : dow + 2;
       const lastFri = new Date(bjNow.getTime() - daysBack * 86400000);
-      const lastSatStr = new Date(lastFri.getTime() + 86400000).toISOString().slice(0, 10);
-      const weekCandidates = sorted.filter((s) => s.date <= lastSatStr);
+      const weekCandidates = sorted.filter(s => s.date === lastFri.toISOString().slice(0, 10));
 
       // ── KPI Weekly P&L ──
       setWeeklyPnl(null);
       setWeeklyPct(null);
-      setWeeklyByMkt([]);
       const currentNetAssets = data.summary.net_assets;
       const currentCapital = data.summary.capital;
-      if (currentNetAssets != null && currentCapital != null && weekCandidates.length > 0) {
+      if (!data.summary.stale_price_count && currentNetAssets != null && currentCapital != null && weekCandidates.length > 0) {
         const weekTarget = weekCandidates[weekCandidates.length - 1];
         if (weekTarget.net_assets != null && weekTarget.capital != null) {
           const currentPnl = currentNetAssets - currentCapital;
@@ -5161,30 +4930,6 @@ export default function PortfolioPage() {
         }
       }
 
-      // ── Weekly per-market P&L ──
-      if (weekCandidates.length > 0) {
-        const currentMp: Record<string, number> = {};
-        for (const h of data.holdings) {
-          currentMp[h.market] = (currentMp[h.market] || 0) + (h.pnl_cny ?? 0);
-        }
-        const parseMarketPnl = (s: Snapshot): Record<string, number> | null => {
-          if (!s.market_pnl) return null;
-          try { return JSON.parse(s.market_pnl); } catch { return null; }
-        };
-        let baseMp: Record<string, number> | null = null;
-        for (let i = weekCandidates.length - 1; i >= 0; i--) {
-          baseMp = parseMarketPnl(weekCandidates[i]);
-          if (baseMp) break;
-        }
-        if (baseMp) {
-          const allMkts = new Set([...Object.keys(currentMp), ...Object.keys(baseMp)]);
-          const items: { market: string; pnl: number }[] = [];
-          for (const m of sortMarkets([...allMkts])) {
-            items.push({ market: m, pnl: (currentMp[m] || 0) - (baseMp[m] || 0) });
-          }
-          if (!cancelled()) setWeeklyByMkt(items);
-        }
-      }
     };
     fetchDerived().catch(() => {});
     return () => ac.abort();
@@ -5213,20 +4958,19 @@ export default function PortfolioPage() {
     }));
   }, [data]);
 
-  // Compute per-market daily breakdown
+  // Preserve missing markets and label partial amounts. Never calculate a
+  // portfolio-wide percentage on an incomplete subset of positions.
+  const dailyRows = useMemo(() => [...(data?.holdings ?? []), ...(data?.daily_closed ?? [])], [data]);
   const dayByMkt = useMemo(() => {
-    if (!data) return [];
-    const map: Record<string, { pnl: number; base: number }> = {};
-    for (const h of data.holdings) {
-      if (h.daily_pnl_cny == null) continue;
-      if (!map[h.market]) map[h.market] = { pnl: 0, base: 0 };
-      map[h.market].pnl += h.daily_pnl_cny;
-      map[h.market].base += h.market_value_cny - h.daily_pnl_cny;
+    const groups = new Map<string, typeof dailyRows>();
+    for (const row of dailyRows) {
+      if (!groups.has(row.market)) groups.set(row.market, []);
+      groups.get(row.market)!.push(row);
     }
-    return sortMarkets(Object.keys(map)).map((m) => ({
-      market: m, pnl: map[m].pnl, pct: map[m].base !== 0 ? (map[m].pnl / map[m].base) * 100 : 0,
-    }));
-  }, [data]);
+    return sortMarkets([...groups.keys()]).map(market => ({market, ...dailyStats(groups.get(market)!)}));
+  }, [dailyRows]);
+  const daily = dailyStats(dailyRows);
+  const dailyStatus = dailyCoverage(daily.covered, daily.total, locale === "zh");
 
   // Allocation data
   const allocByMkt = useMemo(() => {
@@ -5298,7 +5042,7 @@ export default function PortfolioPage() {
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 mb-3">
           <h2 className="text-xl font-bold text-gray-900 dark:text-white m-0">{locale === "zh" ? "投资组合" : "Portfolio Tracker"}</h2>
           {portfolios.length > 1 && (
-            <select value={activePortfolio}
+            <select disabled={loading || panelOpen} value={activePortfolio}
               onChange={(e) => handleSwitchPortfolio(e.target.value)}
               className="text-[11px] px-2 py-0.5 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 cursor-pointer">
               {portfolios.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
@@ -5306,10 +5050,11 @@ export default function PortfolioPage() {
           )}
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 order-last w-full xl:order-none xl:w-auto text-[11px] text-slate-500">
             {updated && <span>{updated} · {locale === "zh" ? "北京时间 · 人民币" : "Beijing · CNY"}</span>}
+            {!!data?.summary.price_dates?.length && <span>{locale === "zh" ? "已知行情日 " : "Dated quotes "}{data.summary.price_dates.join(" / ")}</span>}
             {data?.fx && <FxBanner fx={data.fx} />}
           </div>
           <div className="ml-auto flex flex-wrap gap-1.5 whitespace-nowrap">
-            <button onClick={() => { setPanelEditHolding(null); setPanelOpen(true); }} className="px-3 py-1 text-xs border border-gray-300 dark:border-gray-700 rounded hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors">
+            <button disabled={!data || loading} onClick={() => { setPanelEditHolding(null); setPanelOpen(true); }} className="px-3 py-1 text-xs border border-gray-300 dark:border-gray-700 rounded hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors">
               {locale === "zh" ? "管理" : "Manage"}
             </button>
             {data && hasBook && (
@@ -5375,6 +5120,29 @@ export default function PortfolioPage() {
 
         {data && hasBook && (
           <>
+            {data.summary.report_year == null && (
+              <div role="alert" className="mb-3 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                {locale === "zh" ? "当前连接的后端缺少新版年度数据。快照可能限于最近 365 条，请从新版启动窗口打开组合。" : "This backend lacks annual data. Snapshots may be limited to 365. Open the page from the updated launcher."}
+              </div>
+            )}
+            {gaps.length > 0 && (
+              <div role="status" className="mb-3 rounded-lg bg-amber-50 px-4 py-2 text-sm text-amber-900">
+                {locale === "zh"
+                  ? `近期缺少收盘快照 ${gaps.join("、")}。跨缺口的变动不计作单日收益。`
+                  : `Missing closing snapshots on ${gaps.join(", ")}. Daily statistics exclude changes across gaps.`}
+              </div>
+            )}
+            {(!!data.summary.stale_price_count || !!data.summary.cached_fx?.length || !!data.summary.undated_price_count) && (
+              <div role="alert" className="mb-3 rounded-lg bg-amber-50 px-4 py-2 text-sm text-amber-900">
+                {!!data.summary.stale_price_count && (locale === "zh"
+                  ? `行情缺失或过期 ${data.summary.stale_price_count} 笔，其中 ${data.summary.cost_fallback_count} 笔暂按成本。资产和风险仅供估算，暂停盘中回报。`
+                  : `${data.summary.stale_price_count} missing or stale quotes, ${data.summary.cost_fallback_count} marked at cost. NAV and risk are estimates. Live returns withheld.`)}
+                {!!data.summary.undated_price_count && (locale === "zh"
+                  ? ` 有 ${data.summary.undated_price_count} 笔行情未提供日期，无法核实报价日。`
+                  : ` Quote dates unavailable for ${data.summary.undated_price_count} positions.`)}
+                {!!data.summary.cached_fx?.length && (locale === "zh" ? " 使用缓存汇率 " : " Cached FX ") + data.summary.cached_fx.join(", ")}
+              </div>
+            )}
             {/* Setup tips banner — shown after import until dismissed */}
             <SetupTipsBanner locale={locale} data={data} onOpenPanel={(tab) => { setPanelInitialTab(tab); setPanelOpen(true); }} />
             {ibkrRecon && (
@@ -5382,7 +5150,7 @@ export default function PortfolioPage() {
                 recon={ibkrRecon}
                 locale={locale}
                 onApplied={(next) => {
-                  setIbkrRecon(next && next.diffs ? (next as IbkrRecon) : null);
+                  setIbkrRecon(next && (next.diffs || next.unavailable) ? (next as IbkrRecon) : null);
                   silentRefresh();
                 }}
               />
@@ -5402,9 +5170,9 @@ export default function PortfolioPage() {
                       : ` Missing prices or opening values for ${data.summary.ytd_missing} positions.`)}
                   </div>
                 )}
-                {!data.summary.year_gap && <HeroSummary key={year} year={year} pricedDate={data.summary.unit_nav_priced_on} locale={locale} onGoPerformance={() => setPageTab("performance")}
+                <HeroSummary partial={!!data.summary.year_gap} key={year + activePortfolio} year={year} pricedDate={data.summary.unit_nav_priced_on} locale={locale} onGoPerformance={() => setPageTab("performance")}
                   unitNav={data.summary.unit_nav} unitNavEst={data.summary.unit_nav_est}
-                  unitNavDate={data.summary.unit_nav_date} ytdMwr={data.summary.ytd_mwr} />}
+                  unitNavDate={data.summary.unit_nav_date} ytdMwr={data.summary.ytd_mwr} />
                 {/* ── KPI Row 1: Asset Overview ── */}
                 <div className="flex flex-wrap gap-2 mb-2">
                   <KpiCard label={locale === "zh" ? "资产总值" : "Total Assets"} value={`¥${formatNumber(data.summary.equity_cny + data.summary.cash_cny)}`}
@@ -5427,28 +5195,30 @@ export default function PortfolioPage() {
                     <KpiCard label={locale === "zh" ? "已实现盈亏" : "Realized P&L"} value={`¥${pnlSign(realizedPnl)}`}
                       sub={`${closedCount} trades`} subColor={pnlColor(realizedPnl)} />
                   )}
-                  <KpiCard label={locale === "zh" ? "日盈亏" : "Daily P&L"} value={`¥${pnlSign(data.summary.daily_pnl_cny)}`}
-                    sub={pctStr((() => { const base = data.summary.net_assets - data.summary.daily_pnl_cny; return base ? (data.summary.daily_pnl_cny / base) * 100 : null; })())}
-                    subColor={pnlColor(data.summary.daily_pnl_cny)} />
+                  <KpiCard label={locale === "zh" ? "日盈亏" : "Daily P&L"} value={daily.pnl == null ? "—" : `¥${pnlSign(daily.pnl)}`}
+                    sub={dailyStatus || pctStr((() => {
+                      if (daily.pnl == null) return null;
+                      const base = data.summary.net_assets - daily.pnl;
+                      return base > 0 ? daily.pnl / base * 100 : null;
+                    })())}
+                    subColor={dailyStatus ? "text-amber-600" : pnlColor(daily.pnl)} />
                   {weeklyPnl != null && (
                     <KpiCard label={weeklyLabel || (locale === "zh" ? "本周" : "This Week")}
                       value={`¥${pnlSign(weeklyPnl)}`} sub={pctStr(weeklyPct)} subColor={pnlColor(weeklyPnl)} />
                   )}
                   <KpiCard label={locale === "zh" ? `${year} 组合净盈亏` : `${year} net P&L`}
                     value={data.summary.ytd_net_pnl != null ? `¥${pnlSign(data.summary.ytd_net_pnl)}` : "—"}
-                    sub={data.summary.ytd_mwr_start
-                      ? (locale === "zh" ? `自 ${data.summary.ytd_mwr_start} · 已剔除出入金` : `Since ${data.summary.ytd_mwr_start} · ex flows`)
-                      : undefined}
-                    subColor={pnlColor(data.summary.ytd_net_pnl ?? 0)} />
+                    sub={netReturnCaption(data.summary, locale === "zh")}
+                    subColor={data.summary.ytd_mwr != null ? pnlColor(data.summary.ytd_mwr) : undefined} />
                 </div>
 
                 {/* ── Per-market P&L Strips ── */}
                 {(() => {
                   const allMkts = sortMarkets([...new Set([...dayByMkt.map(x => x.market), ...ytdByMkt.map(x => x.market)])]);
-                  const rows: { label: string; items: typeof ytdByMkt }[] = [
+                  const rows: { label: string; items: {market: string; pnl: number | null; pct?: number; covered?: number; total?: number}[] }[] = [
                     { label: locale === "zh" ? "当日证券" : "Daily", items: dayByMkt },
                   ];
-                  if (ytdByMkt.length > 0) rows.push({ label: locale === "zh" ? "年内证券" : "YTD stocks", items: ytdByMkt });
+                  if (ytdByMkt.length > 0) rows.push({ label: locale === "zh" ? "年内证券" : "YTD", items: ytdByMkt });
                   return (
                     <div className="mb-4 overflow-x-auto">
                       <table className="text-xs font-mono">
@@ -5460,11 +5230,13 @@ export default function PortfolioPage() {
                                 <td className="text-gray-400 opacity-60 whitespace-nowrap w-10 text-right pr-3 py-0.5">{row.label}</td>
                                 {allMkts.map((m) => {
                                   const it = map[m];
-                                  const pnl = it?.pnl ?? 0;
+                                  const pnl = it?.pnl ?? null;
+                                  const coverage = dailyCoverage(it?.covered ?? 0, it?.total ?? 0, locale === "zh");
                                   const pct = it?.pct;
                                   return (
-                                    <td key={m} className={`whitespace-nowrap pr-4 py-0.5 ${pnl !== 0 ? pnlColor(pnl) : "text-gray-300 dark:text-gray-600"}`}>
+                                    <td key={m} className={`whitespace-nowrap pr-4 py-0.5 ${pnl != null && pnl !== 0 ? pnlColor(pnl) : "text-gray-500 dark:text-gray-400"}`}>
                                       {mktLabel(m, locale)} {pnlSign(pnl)}
+                                      {coverage && <span className="ml-1 text-amber-700 dark:text-amber-400">{coverage}</span>}
                                       {pct != null && <span className="opacity-70">({pnlSign(pct, 1)}%)</span>}
                                     </td>
                                   );
@@ -5488,15 +5260,15 @@ export default function PortfolioPage() {
                 <div className="mt-2 mb-4 p-3 rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800">
                   <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-2">{locale === "zh" ? "资产配置" : "Asset Allocation"}</div>
                   <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-8 gap-y-4">
-                    <AllocationBar title={locale === "zh" ? "按市场" : "By Market"} items={allocByMkt} locale={locale} />
-                    <AllocationBar title={locale === "zh" ? "按币种" : "By Currency"} items={allocByCur} locale={locale} />
-                    {allocBySector.length > 1 && <AllocationBar title={locale === "zh" ? "按行业" : "By Sector"} items={allocBySector} locale={locale} />}
+                    <AllocationBar title={locale === "zh" ? "按市场" : "By Market"} items={allocByMkt} />
+                    <AllocationBar title={locale === "zh" ? "按币种" : "By Currency"} items={allocByCur} />
+                    {allocBySector.length > 1 && <AllocationBar title={locale === "zh" ? "按行业" : "By Sector"} items={allocBySector} />}
                   </div>
                 </div>
-                <HoldingsTable holdings={data.holdings} summary={data.summary} locale={locale}
+                <HoldingsTable holdings={data.holdings} locale={locale}
                   onEdit={(h) => { setPanelEditHolding(h); setPanelOpen(true); }}
                   onTrade={(h, dir) => openTrade(h, dir)} />
-                <CashTable cash={data.cash} fx={data.fx} locale={locale} />
+                <CashTable cash={data.cash} locale={locale} />
               </>
             )}
 
@@ -5504,8 +5276,8 @@ export default function PortfolioPage() {
             {pageTab === "performance" && (
               <>
                 <PerformanceSection key={`perf-${refreshKey}`} locale={locale}
-                  liveUnitNav={data.summary.unit_nav_est} liveNetAssets={data.summary.net_assets} />
-                <ReturnAttribution data={data} holdings={data.holdings} closedTrades={allClosedTrades} dividends={dividendsByTicker} locale={locale} />
+                  liveUnitNav={data.summary.unit_nav_est} liveCapital={data.summary.capital} liveNetAssets={data.summary.stale_price_count ? null : data.summary.net_assets} />
+                <ReturnAttribution data={data} holdings={data.holdings} closedTrades={allClosedTrades} dividends={dividendLedger?.by_ticker ?? {}} locale={locale} />
               </>
             )}
 
@@ -5520,9 +5292,9 @@ export default function PortfolioPage() {
             {/* ════════ JOURNALS TAB ════════ */}
             {pageTab === "trades" && (
               <>
-                <PnlJournal key={`journal-${refreshKey}`} locale={locale} />
-                <ClosedTradesSection key={`trades-${refreshKey}`} locale={locale} />
-                <DividendJournal key={`divs-${refreshKey}`} locale={locale} />
+                <PnlJournal snapshots={recentCloses} key={`journal-${refreshKey}`} locale={locale} />
+                <ClosedTradesSection trades={allClosedTrades} key={`trades-${refreshKey}`} locale={locale} />
+                <DividendJournal ledger={dividendLedger} key={`divs-${refreshKey}`} locale={locale} />
               </>
             )}
 
@@ -5560,7 +5332,7 @@ export default function PortfolioPage() {
           </div>
         )}
 
-        {data && <DataPanel holdings={data.holdings} data={data} locale={locale} onRefresh={silentRefresh} open={panelOpen} onClose={() => { setPanelOpen(false); setPanelEditHolding(null); setPanelTradeTarget(null); setPanelTradeDir(null); setPanelFlowDir(null); }} editHolding={panelEditHolding} initialTab={panelInitialTab} tradeTarget={panelTradeTarget} tradeDir={panelTradeDir} flowDir={panelFlowDir} />}
+        {data && <DataPanel holdings={data.holdings} data={data} locale={locale} onRefresh={async () => { await silentRefresh(); setReconRevision(k => k + 1); }} open={panelOpen} onClose={() => { setPanelOpen(false); setPanelEditHolding(null); setPanelTradeTarget(null); setPanelTradeDir(null); setPanelFlowDir(null); }} editHolding={panelEditHolding} initialTab={panelInitialTab} tradeTarget={panelTradeTarget} tradeDir={panelTradeDir} flowDir={panelFlowDir} />}
       </main>
     </>
   );

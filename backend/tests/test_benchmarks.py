@@ -17,6 +17,7 @@ import pytest
 
 from backend.routers import portfolio as P
 
+REAL_TENCENT = P._tencent_csi_closes
 NAMES = ["CSI 300", "S&P 500", "Nasdaq 100", "Hang Seng"]
 
 
@@ -69,6 +70,7 @@ def _prev_bday(date):
 def env(monkeypatch):
     """Fake yfinance + fake cache; FX conversion stubbed to 1:1."""
     cache = FakeCache()
+    monkeypatch.setattr(P, "_tencent_csi_closes", lambda start, end: None)
     # The endpoint does `from backend import persistent_cache as pc` inside the
     # function body, which resolves via the package attribute when the module
     # has already been imported and via sys.modules when it has not — another
@@ -84,7 +86,7 @@ def env(monkeypatch):
     def download(ticker, **kw):
         if ticker in fail:
             return pd.DataFrame()
-        return _closes(ticker, today)
+        return pd.concat([_closes(ticker, "2026-03-06", 1), _closes(ticker, today)])
 
     monkeypatch.setitem(sys.modules, "yfinance",
                         types.SimpleNamespace(download=download))
@@ -154,3 +156,87 @@ def test_concurrent_callers_fetch_once(env, monkeypatch):
         t.join()
     # 4 indices downloaded once, plus the 510300 staleness probe at most
     assert len(calls) <= 5
+
+
+def test_single_current_quote_triggers_alternate_index(env, monkeypatch):
+    key = "benchmarks_cny:2026-03-07"
+    one = _series(env.today, 1)
+    env.cache.put(key, {"CSI 300": one}, ttl=600)
+    yahoo = sys.modules["yfinance"]
+    original = yahoo.download
+    calls = []
+
+    def download(ticker, **kwargs):
+        calls.append(ticker)
+        if ticker == "000300.SS":
+            return _closes(ticker, env.today, 1)
+        return original(ticker, **kwargs)
+
+    monkeypatch.setattr(yahoo, "download", download)
+    rows = P.get_benchmarks(start="2026-03-07")["CSI 300"]
+    assert rows[0]["date"] == "2026-03-06"
+    assert rows[-1]["date"] == env.today
+    assert "399300.SZ" in calls and "510300.SS" not in calls
+
+
+def test_truncated_history_cannot_poison_lastgood(env, monkeypatch):
+    yahoo = sys.modules["yfinance"]
+    original = yahoo.download
+
+    def download(ticker, **kwargs):
+        if ticker in {"000300.SS", "399300.SZ", "510300.SS"}:
+            return _closes(ticker, env.today)  # several rows but no March base
+        return original(ticker, **kwargs)
+
+    monkeypatch.setattr(yahoo, "download", download)
+    key = "benchmarks_cny_lastgood:2026-03-07"
+    env.cache.put(key, {"CSI 300": _series(env.today, 1)}, ttl=600)
+    assert "CSI 300" not in P.get_benchmarks(start="2026-03-07")
+    assert "CSI 300" not in env.cache.get(key)
+    assert env.cache.ttls["benchmarks_cny:2026-03-07"] == 120
+
+
+def test_etf_fallback_uses_one_instrument_for_whole_window(env, monkeypatch):
+    yahoo = sys.modules["yfinance"]
+    original = yahoo.download
+
+    def download(ticker, **kwargs):
+        frame = original(ticker, **kwargs)
+        if ticker in {"000300.SS", "399300.SZ"}:
+            return frame.tail(1)
+        return frame / 100 if ticker == "510300.SS" else frame
+
+    monkeypatch.setattr(yahoo, "download", download)
+    rows = P.get_benchmarks(start="2026-03-07")["CSI 300"]
+    assert rows[0] == {"date": "2026-03-06", "close": 1.0}
+    assert rows[-1] == {"date": env.today, "close": 1.04}
+
+
+def test_independent_index_history_is_used_when_yahoo_returns_one_quote(env, monkeypatch):
+    import requests
+    from unittest.mock import Mock
+
+    yahoo = sys.modules["yfinance"]
+    original = yahoo.download
+
+    def download(ticker, **kw):
+        if ticker == "000300.SS":
+            return _closes(ticker, env.today, 1)
+        assert ticker not in {"399300.SZ", "510300.SS"}
+        return original(ticker, **kw)
+
+    def history(url, params, timeout):
+        symbol, interval, first, last, *_ = params["param"].split(",")
+        assert symbol == "sh000300" and interval == "day"
+        rows = [["2023-07-14", "3904.60", "3899.10"]]
+        for date, close in [("2026-03-06", "4660.44"), (env.today, "3958.29")]:
+            if first <= date <= last:
+                rows.append([date, "3931.47", close])
+        return Mock(json=lambda: {"data": {"sh000300": {"day": rows}}})
+
+    monkeypatch.setattr(requests, "get", history)
+    monkeypatch.setattr(yahoo, "download", download)
+    monkeypatch.setattr(P, "_tencent_csi_closes", REAL_TENCENT)
+    rows = P.get_benchmarks(start="2026-03-06")["CSI 300"]
+    assert rows == [{"date": "2026-03-06", "close": 4660.44},
+                    {"date": env.today, "close": 3958.29}]

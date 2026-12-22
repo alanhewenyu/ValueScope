@@ -94,7 +94,8 @@ def test_no_session_today_zeroes_the_daily_move():
 def test_absurd_overnight_print_falls_back_to_the_regular_close():
     now = datetime.datetime(2026, 8, 10, 22, 0, tzinfo=NY)
     q = _quote(current_night_session=31.33, timestamp_night_session=_ms(2026, 8, 10, 22, 0))
-    assert prices._xueqiu_pick_quote(q, now) == (313.33, 312.41, "regular")
+    # The fallback still values the position, but has no new-session reference.
+    assert prices._xueqiu_pick_quote(q, now) == (313.33, None, "regular")
 
 
 def test_batch_maps_symbols_back_to_tickers(monkeypatch):
@@ -117,7 +118,8 @@ def test_batch_maps_symbols_back_to_tickers(monkeypatch):
 
     assert "0700.HK" not in captured["symbols"]
     assert set(out) == {"AAPL", "BRK-B"}
-    assert out["BRK-B"] == (520.0, "USD", 515.0)
+    assert out["BRK-B"] == (520.0, "USD", None)
+    assert out["AAPL"] == (316.0, "USD", 313.33)
     assert prices.get_price_session  # session tags recorded per ticker
     assert prices._us_session_tag["BRK-B"] == "regular"
 

@@ -6,7 +6,13 @@ from backend.services.portfolio_db import init_db, get_conn, upsert_position, up
 
 
 @pytest.fixture
-def db(tmp_path):
+def db(tmp_path, monkeypatch):
+    from datetime import date
+    from backend.services import portfolio_prices, portfolio_db
+    monkeypatch.setattr(ibkr_flex, "book_day", lambda: date(2026, 7, 10))
+    monkeypatch.setattr(portfolio_db, "PORTFOLIOS", [])
+    monkeypatch.delenv("IBKR_FLEX_MAP", raising=False)
+    monkeypatch.setattr(portfolio_prices, "get_fx_rates", lambda **kw: {"USD": 7})
     path = str(tmp_path / "flex_test.db")
     init_db(path)
     conn = get_conn(path)
@@ -32,7 +38,7 @@ class TestMapTicker:
 
 
 def _stub(monkeypatch, positions, cash, trades=None, account="U1"):
-    stmt = {"report_date": "2026-07-03", "account": account, "trade_count": 0,
+    stmt = {"report_date": "2026-07-09", "account": account, "trade_count": 0,
             "positions": positions, "cash": cash, "trades": trades or []}
     monkeypatch.setattr(ibkr_flex, "fetch_statement",
                         lambda force=False: {"accounts": {account: stmt}})
@@ -83,18 +89,18 @@ class TestReconcile:
         assert ibkr_flex.reconcile(db, "u1")["diffs"] == []
 
     def test_multi_account_picks_mapped_statement(self, db, monkeypatch):
-        upsert_position(db, "QQQ", "Invesco QQQ", "美股", "盈透", "USD", 11, 586.62, user_id="u1")
+        upsert_position(db, "QQQ", "Invesco QQQ", "美股", "盈透", "USD", 5, 20, user_id="u1")
         db.commit()
-        s1 = {"report_date": "2026-07-03", "account": "U16028525", "trade_count": 0,
-              "positions": [_pos("AAPL", 150, 196.033)], "cash": {}}
-        s2 = {"report_date": "2026-07-03", "account": "U19288500", "trade_count": 0,
-              "positions": [_pos("QQQ", 11, 586.62)], "cash": {}}
+        s1 = {"report_date": "2026-07-09", "account": "TEST_ID_0", "trade_count": 0,
+              "positions": [_pos("AAPL", 8, 10)], "cash": {}}
+        s2 = {"report_date": "2026-07-09", "account": "TEST_ID_1", "trade_count": 0,
+              "positions": [_pos("QQQ", 5, 20)], "cash": {}}
         monkeypatch.setattr(ibkr_flex, "fetch_statement",
-                            lambda force=False: {"accounts": {"U16028525": s1, "U19288500": s2}})
-        monkeypatch.setenv("IBKR_FLEX_MAP", "Individual:U16028525,Joint:U19288500")
-        monkeypatch.setattr(ibkr_flex, "_active_portfolio_name", lambda: "Joint")
+                            lambda force=False: {"accounts": {"TEST_ID_0": s1, "TEST_ID_1": s2}})
+        monkeypatch.setenv("IBKR_FLEX_MAP", "TEST_BOOK_0:TEST_ID_0,TEST_BOOK_1:TEST_ID_1")
+        monkeypatch.setattr(ibkr_flex, "_active_portfolio_name", lambda: "TEST_BOOK_1")
         r = ibkr_flex.reconcile(db, "u1")
-        assert r["account"] == "U19288500" and r["diffs"] == []
+        assert r["account"] == "TEST_ID_1" and r["diffs"] == []
 
     def test_ignore_pins_to_both_values(self, db, monkeypatch):
         upsert_position(db, "0700.HK", "腾讯", "港股", "盈透U1", "HKD", 200, 332.32, user_id="u1")
@@ -154,7 +160,7 @@ class TestReconcile:
         assert trades[0]["date"] == "2026-07-09"
 
     def test_multi_account_unmapped_returns_none(self, db, monkeypatch):
-        s = {"report_date": "2026-07-03", "account": "U1", "trade_count": 0,
+        s = {"report_date": "2026-07-09", "account": "U1", "trade_count": 0,
              "positions": [], "cash": {}}
         monkeypatch.setattr(ibkr_flex, "fetch_statement",
                             lambda force=False: {"accounts": {"U1": s, "U2": dict(s, account="U2")}})

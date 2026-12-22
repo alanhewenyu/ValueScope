@@ -1,5 +1,5 @@
 """Offline year-end rehearsal. No external prices, credentials or user data."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import sqlite3
 
 from fastapi import FastAPI, HTTPException
@@ -15,6 +15,7 @@ from backend.services import ibkr_flex, snapshot_scheduler
 @pytest.fixture
 def account(monkeypatch, tmp_path):
     monkeypatch.setattr(db, 'DB_PATH', str(tmp_path / 'isolated.db'))
+    monkeypatch.setattr(db, 'PORTFOLIOS', [])
     db.init_db()
     state = {'price': 110, 'stamp': '2026-12-31 06:10'}
     def clock():
@@ -25,15 +26,20 @@ def account(monkeypatch, tmp_path):
     monkeypatch.setattr(snap, 'fetch_price', lambda tk, regular_only: (state['price'], 'CNY'))
     monkeypatch.setattr(prices, 'fetch_price', lambda tk: (state['price'], 'CNY'))
     monkeypatch.setattr(prices, 'is_price_stale', lambda tk: False)
-    monkeypatch.setattr(prices, 'get_price_as_of', lambda tk: None)
+    # Mock the dated close and batch quote interfaces, keeping this rehearsal offline.
+    monkeypatch.setattr(prices, 'get_price_as_of', lambda tk:
+                        cal.close_day(clock().date() - timedelta(days=1), tk).isoformat())
     monkeypatch.setattr(prices, 'get_fx_rates', lambda **kw: {'CNY': 1})
     monkeypatch.setattr(prices, 'prime_price_cache', lambda ts: None)
-    monkeypatch.setattr(prices, 'refresh_all_prices', lambda **kw: None)
+    monkeypatch.setattr(prices, 'refresh_all_prices', lambda **kw:
+                        {tk: (state['price'], 'CNY') for tk in kw['tickers']})
     monkeypatch.setattr(db, 'get_dcf_valuations', lambda: {})
     with db.get_conn() as c:
         db.upsert_account_setting(c, 'IB', 'cost', cost_method='average')
         db.upsert_position(c, 'ABC', 'Example', 'A股', 'IB', 'CNY', 10, 80)
         c.execute("INSERT INTO industry_cache(ticker, sector) VALUES ('ABC', 'Example')")
+        c.execute("UPDATE positions SET created_at='2026-12-30', updated_at='2026-12-30'")
+        c.execute("UPDATE ytd_baseline_prices SET date='2026-12-30'")
     snap.take_snapshot()
     state.update(stamp='2027-01-01 06:10', price=120)
     yield state
@@ -170,7 +176,7 @@ def test_previous_year_flex_sale(account):
     snap.take_snapshot()
     with db.get_conn() as c:
         pos = c.execute('SELECT * FROM positions').fetchone()
-        ibkr_flex._book_sell(c, pos, [{'date':'2026-12-31','quantity':-1,'price':125}], 1, 'local')
+        ibkr_flex._book_sell(c, pos, [{'date':'2026-12-31','quantity':-1,'price':125}], 1, 'local', rate=1)
         assert c.execute('SELECT ytd_pnl_cny_locked FROM closed_trades').fetchone()[0] == 45
     assert summary()['ytd_pnl_cny'] == 0
 
@@ -272,6 +278,7 @@ def test_same_symbol_and_broker_two_accounts(account):
     account['stamp'] = '2026-12-31 14:00'
     with db.get_conn() as c:
         db.upsert_position(c,'ABC','Example','A股','IB','CNY',3,90,user_id='second')
+        c.execute("UPDATE positions SET updated_at='2026-12-31' WHERE user_id='second'")
     account['stamp'] = '2027-01-01 06:10'
     db.init_db()
     snap.take_snapshot()

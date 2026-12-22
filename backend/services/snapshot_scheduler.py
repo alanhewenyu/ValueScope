@@ -17,13 +17,11 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-from backend.services.portfolio_calendar import opening_day
+from backend.services.portfolio_calendar import opening_day, CN as _CN
 
 logger = logging.getLogger("valuescope.snapshot_scheduler")
 
-_CN = ZoneInfo("Asia/Shanghai")
-_RUN_HOUR, _RUN_MINUTE = 6, 10  # 06:10 Beijing — after the local cron's 06:05
+_RUN_HOUR, _RUN_MINUTE = 6, 10  # 06:10 Beijing — after the local launchd job at 06:02
 
 
 def _closing_morning(now):
@@ -40,6 +38,21 @@ def _seconds_until_next_run() -> float:
 
 
 def _snapshot_all_users() -> None:
+    from backend.services import portfolio_db as db
+    from pathlib import Path
+    paths = [p for _, p in db.PORTFOLIOS] or [db.current_path()]
+    for path in dict.fromkeys(paths):
+        if db.PORTFOLIOS and not Path(path).is_file():
+            logger.error("Configured portfolio missing, skipping")
+            continue
+        try:
+            with db.bind_portfolio(path):
+                _snapshot_book()
+        except Exception:
+            logger.exception("Snapshot job failed for one book")
+
+
+def _snapshot_book():
     from backend.services.portfolio_db import get_conn, init_db
     init_db()
     from backend.services.portfolio_snapshot import take_snapshot

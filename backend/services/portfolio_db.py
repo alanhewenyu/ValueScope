@@ -8,6 +8,10 @@ environment variables, never hardcoded.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from contextlib import contextmanager
+from backend.services.portfolio_fx import required_rate, cached_rates, valid_rate
+from backend.services import portfolio_daily
 import json
 import sqlite3
 import os
@@ -50,6 +54,26 @@ def _parse_portfolios() -> list[tuple[str, str]]:
 
 
 PORTFOLIOS = _parse_portfolios()
+_bound_path = ContextVar("portfolio_path", default=None)
+
+
+def current_path():
+    return _bound_path.get() or DB_PATH
+
+
+@contextmanager
+def bind_portfolio(path):
+    """Pin the ledger across awaits and FastAPI's worker-thread handoff."""
+    token = _bound_path.set(path)
+    try:
+        yield
+    finally:
+        _bound_path.reset(token)
+
+
+def connection_path(conn):
+    return conn.execute("PRAGMA database_list").fetchone()[2]
+
 
 
 # ── Capital configuration (all from env, no hardcoded values) ──
@@ -225,7 +249,7 @@ CREATE INDEX IF NOT EXISTS idx_ytd_year ON ytd_baseline_prices(year);
 # ── Connection ──
 
 def get_conn(db_path: str | None = None) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path or DB_PATH)
+    conn = sqlite3.connect(db_path or current_path())
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -304,30 +328,10 @@ def _migrate_snapshot_market_pnl(conn):
 
 
 def _migrate_snapshot_realized_pnl(conn):
-    try:
+    # Older snapshots may have no realized attribution. Never fill a historical
+    # row from today's trades during a routine dashboard read.
+    if "realized_pnl_cny" not in {r[1] for r in conn.execute("PRAGMA table_info(daily_snapshots)")}:
         conn.execute("ALTER TABLE daily_snapshots ADD COLUMN realized_pnl_cny REAL")
-    except sqlite3.OperationalError:
-        pass
-    if 'user_id' in {r[1] for r in conn.execute('PRAGMA table_info(daily_snapshots)')}:
-        # Never combine accounts on the same calendar day.
-        conn.execute("""UPDATE daily_snapshots AS s SET realized_pnl_cny=(
-            SELECT COALESCE(SUM(t.realized_pnl_cny),0) FROM closed_trades t
-            WHERE t.user_id=s.user_id AND (t.close_date IS NULL OR t.close_date<=date(s.date,'-1 day'))
-        ) WHERE s.realized_pnl_cny IS NULL""")
-        return
-    nulls = conn.execute(
-        "SELECT date FROM daily_snapshots WHERE realized_pnl_cny IS NULL"
-    ).fetchall()
-    if nulls:
-        for row in nulls:
-            sd = row[0]
-            rpnl = conn.execute("""
-                SELECT COALESCE(SUM(realized_pnl_cny), 0) FROM closed_trades
-                WHERE close_date IS NULL OR close_date <= ?
-            """, (sd,)).fetchone()[0]
-            conn.execute(
-                "UPDATE daily_snapshots SET realized_pnl_cny = ? WHERE date = ?",
-                (rpnl, sd))
 
 
 def _migrate_snapshot_stock_pnl(conn):
@@ -345,11 +349,13 @@ def _migrate_backfill_realized_pnl_cny(conn):
     ).fetchone()[0]
     if count > 0:
         return
-    fx = {'CNY': 1.0, 'USD': 6.897, 'HKD': 0.882, 'JPY': 0.04378}
+    fx = {'CNY': 1.0}
     for row in conn.execute("SELECT currency, rate_to_cny FROM fx_rates"):
         fx[row[0]] = row[1]
     for row in conn.execute("SELECT id, currency, realized_pnl FROM closed_trades"):
-        rate = fx.get(row['currency'], 1.0)
+        rate = fx.get(row['currency'])
+        if not valid_rate(row['currency'], rate):
+            continue
         pnl_cny = row['realized_pnl'] * rate
         conn.execute("UPDATE closed_trades SET realized_pnl_cny=? WHERE id=?",
                       (pnl_cny, row['id']))
@@ -445,7 +451,9 @@ def _migrate_backfill_stock_pnl_ytd_base(conn):
         tk, price, cur = r[0], r[1], r[2]
         qty = r[3] if r[3] is not None else 0
         cost = r[4] if r[4] is not None else price
-        pnl_cny = (price - cost) * qty * fx.get(cur, 1.0)
+        if not valid_rate(cur, fx.get(cur)):
+            return
+        pnl_cny = (price - cost) * qty * fx[cur]
         name, market = pos_info.get(tk, (tk, ''))
         key = (tk, market)
         if key in stock_pnl:  # multiple broker rows per ticker — accumulate
@@ -476,7 +484,7 @@ def _migrate_backfill_stock_pnl_ytd_base(conn):
 def init_db(db_path: str | None = None) -> None:
     """Initialize database schema and run all migrations."""
     with get_conn(db_path) as conn:
-        conn.executescript(SCHEMA)
+        conn.executescript(SCHEMA + portfolio_daily.SCHEMA)
         _migrate_closed_trades(conn)
         _migrate_margin_multi_currency(conn)
         _migrate_snapshot_market_data(conn)
@@ -485,9 +493,9 @@ def init_db(db_path: str | None = None) -> None:
         _migrate_snapshot_market_pnl(conn)
         _migrate_snapshot_realized_pnl(conn)
         _migrate_snapshot_stock_pnl(conn)
-        _migrate_backfill_realized_pnl_cny(conn)
         legacy = 'user_id' not in {r[1] for r in conn.execute('PRAGMA table_info(daily_snapshots)')}
         if legacy:
+            _migrate_backfill_realized_pnl_cny(conn)
             _migrate_backfill_market_detail(conn)
         _migrate_ytd_add_qty_cost(conn)
         _migrate_stock_pnl_add_market_pk(conn)
@@ -521,7 +529,7 @@ def _migrate_seed_account_settings(conn):
     # Skip env-based seeding for non-default portfolios in multi-portfolio setup
     if PORTFOLIOS:
         default_path = os.environ.get('PORTFOLIO_DB_PATH', os.path.join(_DATA_DIR, 'portfolio.db'))
-        if os.path.abspath(DB_PATH) != os.path.abspath(default_path):
+        if os.path.abspath(connection_path(conn)) != os.path.abspath(default_path):
             return
 
     # Seed from env vars (one-time migration)
@@ -1042,7 +1050,7 @@ def add_deposit_record(conn: sqlite3.Connection, broker: str,
             "SELECT 1 FROM capital_base WHERE user_id=?", (user_id,)).fetchone():
         compute_capital(conn, {}, user_id)  # initialise legacy cursor before inserting
     if amount is None:
-        amount = amount_cny / fx_rate if fx_rate else amount_cny
+        amount = amount_cny / required_rate({currency: fx_rate}, currency)
     conn.execute("""
         INSERT INTO deposit_history (broker, amount_cny, fx_rate, deposit_date, notes, user_id, currency, amount, cash_linked)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1140,9 +1148,12 @@ def compute_capital(conn: sqlite3.Connection, fx: dict[str, float],
     base_cny, base_date = row[0], row[1]
     # Existing accounts keep the published total. New ledger rows (including
     # late entries dated before base_date) move capital exactly once.
-    conn.execute("INSERT OR IGNORE INTO capital_cursor SELECT ?, COALESCE(MAX(id),0) "
-                 "FROM deposit_history WHERE user_id=?", (user_id, user_id))
-    cursor = conn.execute("SELECT last_id FROM capital_cursor WHERE user_id=?", (user_id,)).fetchone()[0]
+    cursor_row = conn.execute("SELECT last_id FROM capital_cursor WHERE user_id=?", (user_id,)).fetchone()
+    if not cursor_row:
+        conn.execute("INSERT OR IGNORE INTO capital_cursor SELECT ?, COALESCE(MAX(id),0) "
+                     "FROM deposit_history WHERE user_id=?", (user_id, user_id))
+        cursor_row = conn.execute("SELECT last_id FROM capital_cursor WHERE user_id=?", (user_id,)).fetchone()
+    cursor = cursor_row[0]
     flows = conn.execute(
         "SELECT COALESCE(SUM(amount_cny), 0) FROM deposit_history "
         "WHERE user_id=? AND deposit_date IS NOT NULL AND deposit_date != '' AND (deposit_date > ? OR id > ?)",
@@ -1190,21 +1201,22 @@ def _compute_capital_legacy(conn: sqlite3.Connection, fx: dict[str, float],
             "SELECT broker, currency, quantity, cost_price "
             "FROM positions WHERE status='open' AND user_id=?", (user_id,)):
         if row['broker'] in cost_brokers:
-            position_cost += row['quantity'] * row['cost_price'] * fx.get(row['currency'], 1.0)
+            position_cost += row['quantity'] * row['cost_price'] * required_rate(fx, row['currency'])
 
     # Cash (cost-mode accounts only; also include accounts not in any setting like banks)
     cash_cny = 0.0
     for row in conn.execute(
             "SELECT account, currency, balance FROM cash_balances WHERE user_id=?", (user_id,)):
-        if row['account'] not in deposit_brokers:
-            cash_cny += row['balance'] * fx.get(row['currency'], 1.0)
+        if row['balance'] and row['account'] not in deposit_brokers:
+            cash_cny += row['balance'] * required_rate(fx, row['currency'])
 
     # Off-exchange leverage
     margin_off = 0.0
     for row in conn.execute(
             "SELECT currency, amount FROM margin_balances "
             "WHERE category='off_exchange' AND user_id=?", (user_id,)):
-        margin_off += row['amount'] * fx.get(row['currency'], 1.0)
+        if row['amount']:
+            margin_off += row['amount'] * required_rate(fx, row['currency'])
 
     # Realized P&L (cost-mode accounts only)
     realised_pl = 0.0
@@ -1384,15 +1396,8 @@ def upsert_snapshot(conn: sqlite3.Connection, date: str, total_assets: float,
     """, (date, total_assets, net_assets, equity_mv, cash, leverage, total_pnl,
           market_data, capital, market_pnl, realized_pnl_cny, user_id, units, unit_nav, fx_json, cash_json, priced_on))
 
-    if market_pnl:
-        conn.execute("""
-            UPDATE daily_snapshots SET market_pnl = ?
-            WHERE date = ? AND user_id = ? AND market_pnl IS NULL""", (market_pnl, date, user_id))
-    if realized_pnl_cny is not None:
-        conn.execute("""
-            UPDATE daily_snapshots SET realized_pnl_cny = ?
-            WHERE date = ? AND user_id = ? AND realized_pnl_cny IS NULL""", (realized_pnl_cny, date, user_id))
-
+    if not cur.rowcount:
+        return False
     if market_detail:
         for market, cur_dict in market_detail.items():
             if isinstance(cur_dict, dict):
@@ -1409,7 +1414,7 @@ def upsert_snapshot(conn: sqlite3.Connection, date: str, total_assets: float,
             """, (date, sp['ticker'], sp.get('name'), sp.get('market', ''), sp.get('pnl_cny', 0), user_id))
 
 
-    return cur.rowcount == 1
+    return True
 
 
 # ── YTD baselines ──
@@ -1530,11 +1535,12 @@ def compute_locked_ytd_cny(conn: sqlite3.Connection, ticker: str | None, broker:
     fx = None
     if realized_pnl and realized_pnl_cny is not None:
         implied = realized_pnl_cny / realized_pnl
-        if 0.001 < implied < 100:
+        if valid_rate(currency, implied):
             fx = implied
     if fx is None:
-        r = conn.execute("SELECT rate_to_cny FROM fx_rates WHERE currency=?", (currency,)).fetchone()
-        fx = r[0] if r else 1.0
+        if native == 0:
+            return 0.0
+        fx = required_rate(cached_rates(conn), currency)
     return native * fx
 
 

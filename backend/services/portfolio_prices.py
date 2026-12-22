@@ -8,6 +8,7 @@ all configuration via environment variables.
 from __future__ import annotations
 
 import datetime
+from math import isfinite
 import logging
 import os
 import re
@@ -16,7 +17,8 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
-from .portfolio_db import DB_PATH
+from .portfolio_db import current_path
+from .portfolio_fx import acceptable, cached_rates, valid_rate
 
 logger = logging.getLogger("valuescope.portfolio.prices")
 
@@ -186,7 +188,7 @@ _EM_BATCH_FIELDS = 'f1,f2,f12,f13,f18,f297'
 _EM_BATCH_SIZE = 50
 
 
-def _fetch_eastmoney_batch(tickers: list[str]) -> dict[str, tuple[float, str, float | None]]:
+def _fetch_eastmoney_batch(tickers: list[str], *, dates=None) -> dict[str, tuple[float, str, float | None]]:
     """Batch-fetch eastmoney quotes, 50 tickers per request.
 
     Secondary to _fetch_tencent_batch: this host drops connections often
@@ -232,6 +234,8 @@ def _fetch_eastmoney_batch(tickers: list[str]) -> dict[str, tuple[float, str, fl
                 price = float(price_raw) / divisor
                 prev_raw = row.get('f18')
                 prev_close = float(prev_raw) / divisor if prev_raw not in (None, '-') else None
+                if dates is not None:
+                    dates[ticker] = _quote_date(row.get('f297'))
                 prev_close = _zero_if_stale_date(ticker, row.get('f297'), price, prev_close)
                 currency = 'HKD' if ticker.endswith('.HK') else _infer_currency(ticker)
                 out[ticker] = (price, currency, prev_close)
@@ -239,6 +243,13 @@ def _fetch_eastmoney_batch(tickers: list[str]) -> dict[str, tuple[float, str, fl
                 logger.warning("eastmoney batch row parse failed: %s", e)
 
     return out
+
+
+def _quote_date(raw):
+    try:
+        return datetime.datetime.strptime(str(raw), "%Y%m%d").date().isoformat()
+    except ValueError:
+        return None
 
 
 def _zero_if_stale_date(ticker: str, f297, price: float, prev_close: float | None) -> float | None:
@@ -281,7 +292,7 @@ def _tencent_symbol(ticker: str) -> str | None:
     return None
 
 
-def _fetch_tencent_batch(tickers: list[str]) -> dict[str, tuple[float, str, float | None]]:
+def _fetch_tencent_batch(tickers: list[str], *, dates=None) -> dict[str, tuple[float, str, float | None]]:
     """Batch-fetch HKEX/SSE/SZSE quotes from Tencent. Never raises.
 
     Preferred over eastmoney: it answers the whole book in one request in
@@ -327,6 +338,8 @@ def _fetch_tencent_batch(tickers: list[str]) -> dict[str, tuple[float, str, floa
                 # "20260731101051" for the mainland boards. Reduce both to
                 # YYYYMMDD for the no-session-today guard.
                 digits = ''.join(c for c in (fields[30] if len(fields) > 30 else '') if c.isdigit())
+                if dates is not None:
+                    dates[ticker] = _quote_date(digits[:8])
                 prev_close = _zero_if_stale_date(
                     ticker, digits[:8] if len(digits) >= 8 else None, price, prev_close)
                 currency = 'HKD' if ticker.endswith('.HK') else _infer_currency(ticker)
@@ -424,6 +437,30 @@ def _fetch_xueqiu_raw(symbols: str) -> list[dict]:
     return items
 
 
+def _ny_now():
+    from zoneinfo import ZoneInfo
+    return datetime.datetime.now(ZoneInfo('America/New_York'))
+
+
+def _us_day(stamp):
+    # Treat 20:00–04:00 NY as a single session, including Sunday evening.
+    return stamp.date() + datetime.timedelta(days=int(stamp.hour >= 20))
+
+
+def _us_reference(now, stamp, reference):
+    # A last price can still value holdings without being a daily return.
+    if _us_day(now).weekday() >= 5:
+        return None
+    if stamp is None or _us_day(stamp) != _us_day(now) or stamp > now + datetime.timedelta(minutes=2):
+        return None
+    if (now.hour, now.minute) >= (9, 30) and now.hour < 20 and (
+            stamp.date() != now.date() or (stamp.hour, stamp.minute) < (9, 30)):
+        return None
+    if reference and isfinite(float(reference)) and float(reference) > 0:
+        return float(reference)
+    return None
+
+
 def _xueqiu_pick_quote(q: dict, now: datetime.datetime | None = None
                        ) -> tuple[float, float | None, str] | None:
     """Pick (price, prev_close, session) from one xueqiu US quote.
@@ -442,7 +479,7 @@ def _xueqiu_pick_quote(q: dict, now: datetime.datetime | None = None
     """
     from zoneinfo import ZoneInfo
     ny = ZoneInfo('America/New_York')
-    now = now or datetime.datetime.now(ny)
+    now = now.astimezone(ny) if now else _ny_now()
 
     reg = q.get('current')
     reg = float(reg) if reg else None
@@ -452,7 +489,7 @@ def _xueqiu_pick_quote(q: dict, now: datetime.datetime | None = None
         ('night', q.get('current_night_session'), q.get('timestamp_night_session')),
     ]
     valid = [(s, float(p), int(ts)) for s, p, ts in candidates
-             if p and ts and float(p) > 0]
+             if p and ts and isfinite(float(p)) and float(p) > 0]
     if not valid:
         return None
 
@@ -478,17 +515,22 @@ def _xueqiu_pick_quote(q: dict, now: datetime.datetime | None = None
         # the roll and measured from today's close.
         prev_close = last_close if when.hour >= 16 else reg
 
-    # Nothing traded today in NY (weekend, holiday, or the 20:00-04:00 window
-    # with no overnight book): the newest print is a previous session's, and
-    # pairing it with any earlier close would replay that session as "today".
-    if when.date() < now.date():
+    if _us_day(now).weekday() >= 5:
+        # Scheduled weekend closure, preserve the established display convention.
         prev_close = price
+    else:
+        prev_close = _us_reference(now, when, prev_close)
+        if session == 'night' or (session == 'extended' and when.hour < 16):
+            # A pre-market / overnight mark needs the previous regular close.
+            base_time = datetime.datetime.fromtimestamp(float(q.get('timestamp') or 0) / 1000, ny)
+            if not 1 <= (_us_day(now) - base_time.date()).days <= 4 or base_time.hour < 16:
+                prev_close = None
 
     return (price, prev_close, session)
 
 
 def _fetch_xueqiu_us_batch(tickers: list[str], regular_only: bool = False,
-                           now: datetime.datetime | None = None
+                           now: datetime.datetime | None = None, *, dates=None
                            ) -> dict[str, tuple[float, str, float | None]]:
     """Batch-fetch US quotes from xueqiu. Never raises.
 
@@ -534,6 +576,12 @@ def _fetch_xueqiu_us_batch(tickers: list[str], regular_only: bool = False,
                 if not picked:
                     continue
                 price, prev_close, session = picked
+                if dates is not None:
+                    stamp_field = {"regular":"timestamp", "extended":"timestamp_ext", "night":"timestamp_night_session"}[session]
+                    timestamp = q.get(stamp_field)
+                    if timestamp:
+                        at = datetime.datetime.fromtimestamp(float(timestamp) / 1000, _ny_now().tzinfo)
+                        dates[ticker] = _us_day(at).isoformat()
                 _us_session_tag[ticker] = session
                 out[ticker] = (price, 'USD', prev_close)
             except (TypeError, ValueError, KeyError) as e:
@@ -544,7 +592,7 @@ def _fetch_xueqiu_us_batch(tickers: list[str], regular_only: bool = False,
 
 def get_price_session(ticker: str) -> str | None:
     """Which US session the cached price came from: regular/extended/night."""
-    if get_price_source(ticker) != 'xueqiu':
+    if get_price_source(ticker) != 'xueqiu' or get_previous_close(ticker) is None:
         return None
     return _us_session_tag.get(ticker)
 
@@ -560,23 +608,24 @@ def prime_price_cache(tickers: list[str]) -> int:
     if not tickers:
         return 0
 
+    dates = {}
     seeded: dict[str, tuple[float, str, float | None]] = {}
     try:
-        seeded = _fetch_tencent_batch(tickers)
+        seeded = _fetch_tencent_batch(tickers, dates=dates)
     except Exception as e:
         logger.warning("tencent prime failed: %s", e)
 
     missing = [t for t in tickers if t not in seeded and _eastmoney_secid(t)]
     if missing:
         try:
-            seeded.update(_fetch_eastmoney_batch(missing))
+            seeded.update(_fetch_eastmoney_batch(missing, dates=dates))
         except Exception as e:
             logger.warning("eastmoney prime failed: %s", e)
 
     now = _time.time()
     for ticker, (price, currency, prev_close) in seeded.items():
         if price is not None:
-            _price_cache[ticker] = (price, currency, prev_close, now, 'domestic')
+            _price_cache[ticker] = (price, currency, prev_close, now, 'domestic', dates.get(ticker), False)
 
     # US names in the same one-shot style. Snapshot callers ask for
     # regular_only, which skips the cache for US tickers, so seeding
@@ -584,13 +633,18 @@ def prime_price_cache(tickers: list[str]) -> int:
     us = [t for t in tickers if t not in seeded and _xueqiu_us_symbol(t)]
     if us:
         try:
-            xq = _fetch_xueqiu_us_batch(us)
+            xq = _fetch_xueqiu_us_batch(us, dates=dates)
         except Exception as e:
             logger.warning("xueqiu prime failed: %s", e)
             xq = {}
         for ticker, (price, currency, prev_close) in xq.items():
+            # During Yahoo coverage, let fetch_price try an alternative to
+            # an undated or prior-session print. Do not fan out overnight.
+            if prev_close is None and 4 <= _ny_now().hour < 20:
+                _price_cache.pop(ticker, None)
+                continue
             if price is not None:
-                _price_cache[ticker] = (price, currency, prev_close, now, 'xueqiu')
+                _price_cache[ticker] = (price, currency, prev_close, now, 'xueqiu', dates.get(ticker), False)
         seeded.update(xq)
 
     return len(seeded)
@@ -821,88 +875,39 @@ def fetch_fund_nav(code: str) -> tuple[float | None, str | None, float | None]:
 
 
 def _fetch_us_extended(t, currency):
-    """Fetch US stock with extended-hours pricing and a matching prev_close.
-
-    price      = most recent available (regular / pre-market / after-hours).
-    prev_close = the reference the day's move is measured from, which depends
-                 on where in the session cycle we are. The day rolls once, at
-                 20:00 NY when extended trading ends (08:00 Beijing):
-
-                   REGULAR, POST   -> previous regular close
-                   POSTPOST, PRE   -> today's regular close
-
-    Uses tk.info which provides marketState, postMarketPrice, preMarketPrice.
-    """
+    """Yahoo may have no current US session. Keep the valuation, omit the move."""
+    now = _ny_now()
     try:
         info = t.info
     except Exception:
-        # Fallback: fast_info + history (old approach)
-        fi = t.fast_info
-        price = float(fi.last_price) if fi.last_price and fi.last_price > 0 else None
-        hist = t.history(period='5d')
-        prev_close = float(hist['Close'].iloc[-2]) if hist is not None and len(hist) >= 2 else None
-        if price is None and hist is not None and not hist.empty:
-            price = float(hist['Close'].iloc[-1])
-        return (price, currency, prev_close)
+        price = t.fast_info.last_price
+        return (float(price) if price and price > 0 else None, currency, None)
 
-    market_state = info.get('marketState', '')
-    reg_price = info.get('regularMarketPrice')
-    reg_prev  = info.get('regularMarketPreviousClose')
+    def field(prefix):
+        value = info.get(prefix + 'Price')
+        ts = info.get(prefix + 'Time')
+        try:
+            px = float(value)
+            stamp = datetime.datetime.fromtimestamp(float(ts), now.tzinfo) if ts else None
+            return (px if isfinite(px) and px > 0 else None, stamp)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None, None
 
-    if market_state == 'REGULAR':
-        price = reg_price
-        prev_close = reg_prev
-    elif market_state == 'POST':
-        # 16:00-20:00 NY: after-hours is still part of TODAY's session, so the
-        # reference stays the PREVIOUS regular close. Pairing the after-hours
-        # price with today's own close instead would drop the regular
-        # session's move from the daily P&L the moment the bell rings — AAPL
-        # closing -1.4% and then falling 6% on earnings would read as -6.3%
-        # for the day rather than -7.6%.
-        price = info.get('postMarketPrice') or reg_price
-        prev_close = reg_prev
-    elif market_state == 'POSTPOST':
-        # 20:00 NY onwards: extended trading for the day is over, so the day
-        # rolls here and today's close becomes the new reference. This is the
-        # single roll point (20:00 NY = 08:00 Beijing) — it matches IBKR's
-        # "since previous close", and because PRE below uses the same
-        # reg_price reference, the 04:00 NY pre-market open causes no jump.
-        # Carrying reg_prev through this window instead would count one
-        # session's move inside two different "days".
-        price = info.get('postMarketPrice') or reg_price
-        prev_close = reg_price
-    else:
-        price = info.get('preMarketPrice') or info.get('postMarketPrice') or reg_price
-        prev_close = reg_price
-        if market_state == 'PRE' and info.get('preMarketPrice'):
-            # Live pre-market on a scheduled trading day (holidays stay
-            # CLOSED, never PRE): the pre-market move vs the last regular
-            # close IS today's move — keep it. The stale-date zeroing below
-            # would wipe it, because regularMarketTime still points at the
-            # previous session until today's open.
-            pass
-        else:
-            # No session today in the exchange's timezone (weekend/holiday):
-            # zero the daily P&L instead of showing Friday's move / stale
-            # after-hours drift as "today"
-            try:
-                from zoneinfo import ZoneInfo
-                ts = info.get('regularMarketTime')
-                tz = ZoneInfo(info.get('exchangeTimezoneName') or 'America/New_York')
-                if ts and datetime.datetime.fromtimestamp(int(ts), tz).date() < datetime.datetime.now(tz).date():
-                    prev_close = price
-                elif not ts and _exchange_weekend(getattr(t, 'ticker', '')):
-                    prev_close = price
-            except Exception:
-                if _exchange_weekend(getattr(t, 'ticker', '')):
-                    prev_close = price
-
-    if price is not None:
-        price = float(price)
-    if prev_close is not None:
-        prev_close = float(prev_close)
-
-    return (price, currency, prev_close)
+    reg, at = field('regularMarket')
+    value, stamp = reg, at
+    reference = info.get('regularMarketPreviousClose')
+    state = info.get('marketState')
+    if state in ('PRE', 'PREPRE', 'POST', 'POSTPOST'):
+        pre = state.startswith('PRE')
+        ext, ext_time = field('preMarket' if pre else 'postMarket')
+        if ext and ext_time and (not at or ext_time > at) and _us_day(ext_time) == _us_day(now):
+            value, stamp = ext, ext_time
+            if pre:
+                reference = reg if at and 1 <= (_us_day(now) - at.date()).days <= 4 else None
+            elif not at or at.date() != stamp.date():
+                reference = None
+    prev = _us_reference(now, stamp, reference)
+    return (value, currency, prev)
 
 
 _EXCHANGE_TZ_BY_SUFFIX = [
@@ -1035,6 +1040,7 @@ def fetch_price(ticker: str, regular_only: bool = False) -> tuple[float | None, 
             return cached[0], cached[1]
 
     source = None
+    dates = {}
     # Chinese fund codes (6 digits, no suffix) -> use eastmoney fund API
     if _FUND_CODE_RE.match(ticker):
         nav, cur, prev_nav = fetch_fund_nav(ticker)
@@ -1069,10 +1075,17 @@ def fetch_price(ticker: str, regular_only: bool = False) -> tuple[float | None, 
             # i.e. the whole local trading day, where the price would
             # otherwise sit frozen on the 20:00 print.
             if us_sym and not regular_only:
-                got = _fetch_xueqiu_us_batch([ticker])
+                got = _fetch_xueqiu_us_batch([ticker], dates=dates)
                 if ticker in got:
                     result = got[ticker]
                     source = 'xueqiu'
+                    if result[2] is None and 4 <= _ny_now().hour < 20:
+                        try:
+                            alt = _fetch_yfinance(ticker, currency)
+                            if alt[0] and alt[2]:
+                                result, source = alt, 'yfinance'
+                        except Exception:
+                            pass
 
             if result[0] is None:
                 try:
@@ -1109,19 +1122,23 @@ def fetch_price(ticker: str, regular_only: bool = False) -> tuple[float | None, 
     # which would show the last trading day's move as "today". Zero it here
     # at the chokepoint so no fallback path can leak it back in.
     #
-    # xueqiu is exempt: _xueqiu_pick_quote already zeroes a print older than
-    # today, and the overnight book opens Sunday 20:00 NY — still "weekend"
+    # US trading windows can begin on Sunday 20:00 NY — still "weekend"
     # by weekday, but a live session whose move belongs to Monday.
     if (result[0] is not None and result[2] is not None
-            and source != 'xueqiu' and _exchange_weekend(ticker)):
+            and source != 'xueqiu' and _exchange_weekend(ticker)
+            and not (_xueqiu_us_symbol(ticker) and _us_day(_ny_now()).weekday() < 5)):
         result = (result[0], result[1], result[0])
+
+    if source == 'fmp' and _xueqiu_us_symbol(ticker) and not regular_only:
+        # The fallback tuple has no exchange timestamp. Never replay yesterday.
+        result = (result[0], result[1], None)
 
     # Only cache successful fetches; failed ones (None) should be retried immediately
     if result[0] is not None:
         meta = _fund_nav_meta.get(ticker, {}) if _FUND_CODE_RE.match(ticker) else {}
         _price_cache[ticker] = (
             result[0], result[1], result[2], _time.time(), source,
-            meta.get('nav_date'), bool(meta.get('stale', False)),
+            dates.get(ticker) if source == 'xueqiu' else meta.get('nav_date'), bool(meta.get('stale', False)),
         )
     return result[0], result[1]
 
@@ -1130,6 +1147,11 @@ def get_previous_close(ticker: str) -> float | None:
     """Get cached previous close price for a ticker. Call fetch_price first."""
     cached = _price_cache.get(ticker)
     if cached:
+        if _xueqiu_us_symbol(ticker):
+            now = _ny_now()
+            fetched = datetime.datetime.fromtimestamp(cached[3], now.tzinfo)
+            if _us_day(now) != _us_day(fetched):
+                return None
         return cached[2]  # previous_close
     return None
 
@@ -1141,7 +1163,7 @@ def get_price_source(ticker: str) -> str | None:
 
 
 def get_price_as_of(ticker: str) -> str | None:
-    """Provider's valuation date (currently populated for mutual funds)."""
+    """Provider date where available, with NY overnight sessions rolled at 20:00."""
     cached = _price_cache.get(ticker)
     return cached[5] if cached and len(cached) > 5 else None
 
@@ -1192,7 +1214,7 @@ def get_price_delay_minutes(ticker: str) -> int:
 
 def fetch_fx_rate(currency: str) -> float | None:
     """Fetch FX rate to CNY. Returns rate or None."""
-    if not currency or currency == 'CNY':
+    if currency == 'CNY':
         return 1.0
 
     cached = _fx_cache.get(currency)
@@ -1238,9 +1260,16 @@ def fetch_fx_rate(currency: str) -> float | None:
             result = None
 
     # Only cache successful fetches; failed ones (None) should be retried immediately
+    if not valid_rate(currency, result):
+        return None
     if result is not None:
         _fx_cache[currency] = (result, _time.time())
     return result
+
+
+class FxRates(dict):
+    """Expose fallback currencies separately from the numeric wire format."""
+    fallback = ()
 
 
 def get_fx_rates(db_path: str | None = None) -> dict[str, float]:
@@ -1250,38 +1279,36 @@ def get_fx_rates(db_path: str | None = None) -> dict[str, float]:
     ``fx_rates`` table so the DB fallback stays up-to-date even when
     snapshot cron cannot fetch (e.g. missing yfinance in cron env).
     """
-    path = db_path or DB_PATH
-    rates = {'CNY': 1.0}
+    path = db_path or current_path()
+    rates = FxRates(CNY=1.0)
 
     # Load DB defaults
     try:
         with sqlite3.connect(path) as conn:
-            for row in conn.execute("SELECT currency, rate_to_cny FROM fx_rates"):
-                rates[row[0]] = row[1]
+            rates.update(cached_rates(conn))
     except Exception:
         pass
 
     # Try live rates in parallel (3 requests at once instead of sequential)
     _fx_currencies = ('USD', 'HKD', 'JPY')
     try:
-        _fx_results = list(_pool.map(fetch_fx_rate, _fx_currencies, timeout=15))
-    except Exception:
-        _fx_results = [None, None, None]
-
+        from concurrent.futures import wait
+        jobs = {_pool.submit(fetch_fx_rate, c): c for c in _fx_currencies}
+        done, _ = wait(jobs, timeout=15)
+    except RuntimeError:
+        done = ()
     _updated = []
-    for cur, live in zip(_fx_currencies, _fx_results):
-        if live:
-            # Sanity check: reject live rate if >15% away from DB fallback
-            db_rate = rates.get(cur)
-            if db_rate and db_rate > 0:
-                deviation = abs(live - db_rate) / db_rate
-                if deviation > 0.15:
-                    logger.warning("FX sanity check REJECTED %s: live=%.6f vs db=%.6f (deviation=%.0f%%)",
-                                   cur, live, db_rate, deviation * 100)
-                    continue  # keep DB fallback
+    for job in done:
+        cur = jobs[job]
+        try:
+            live = job.result()
+        except Exception:
+            continue
+        if acceptable(cur, live, rates):
             rates[cur] = live
             _updated.append((cur, live))
 
+    rates.fallback = sorted(set(rates) - {"CNY"} - {c for c, _ in _updated})
     # Persist successful live rates to DB so fallback stays fresh
     if _updated:
         try:
@@ -1301,15 +1328,16 @@ def get_fx_rates(db_path: str | None = None) -> dict[str, float]:
     return rates
 
 
-def refresh_all_prices(db_path: str | None = None, timeout: float = 25.0) -> dict[str, tuple[float, str]]:
+def refresh_all_prices(db_path: str | None = None, timeout: float = 25.0, *, tickers=None) -> dict[str, tuple[float, str]]:
     """Fetch prices for all open positions with overall timeout.
     Returns {ticker: (price, currency)}. Partial results if timeout hit."""
     from concurrent.futures import as_completed, TimeoutError as FuturesTimeoutError
-    path = db_path or DB_PATH
-    with sqlite3.connect(path) as conn:
-        tickers = [r[0] for r in conn.execute(
-            "SELECT DISTINCT ticker FROM positions WHERE status='open' AND ticker != ''"
-        ).fetchall()]
+    path = db_path or current_path()
+    if tickers is None:
+        with sqlite3.connect(path) as conn:
+            tickers = [r[0] for r in conn.execute(
+                "SELECT DISTINCT ticker FROM positions WHERE status='open' AND ticker != ''")]
+    tickers = list(dict.fromkeys(tickers))
 
     results = {}
     if not tickers:
@@ -1318,7 +1346,8 @@ def refresh_all_prices(db_path: str | None = None, timeout: float = 25.0) -> dic
     # One batched call covers every mainland/HK name up front; the fan-out
     # below then serves those from cache and only hits the network for US,
     # JP and fund codes.
-    prime_price_cache(tickers)
+    prime_price_cache([t for t in tickers if t not in _price_cache or
+                       _time.time() - _price_cache[t][3] >= _PRICE_TTL])
 
     futures = {_pool.submit(fetch_price, t): t for t in tickers}
     try:
@@ -1339,6 +1368,7 @@ def refresh_all_prices(db_path: str | None = None, timeout: float = 25.0) -> dic
 
 def prefetch_all(db_path: str | None = None) -> None:
     """Prefetch FX rates and all position prices in parallel."""
+    db_path = db_path or current_path()
     fx_future = _pool.submit(get_fx_rates, db_path)
     prices_future = _pool.submit(refresh_all_prices, db_path)
     fx_future.result(timeout=30)

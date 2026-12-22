@@ -18,11 +18,25 @@ def book_day():
 
 
 def opening_day(year):
-    day = date(year, 1, 1) - timedelta(days=1)
+    return previous_weekday(date(year, 1, 1))
+
+
+def priced_on(captured: str, explicit=None):
+    return explicit or (date.fromisoformat(captured) - timedelta(days=1)).isoformat()
+
+
+def previous_weekday(day):
+    day -= timedelta(days=1)
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     return day
 
 
-def priced_on(captured: str, explicit=None):
-    return explicit or (date.fromisoformat(captured) - timedelta(days=1)).isoformat()
+def close_day(day, ticker):
+    """Only roll back known closures. Other missing sessions require review."""
+    while (day.weekday() >= 5 or (day.month, day.day) == (1, 1)
+           or (ticker.endswith(".T") and (day.month, day.day) in ((12, 31), (1, 2), (1, 3)))
+           or (not ticker.endswith((".SS", ".SZ", ".BJ", ".T")) and not ticker.isdigit()
+               and (day.month, day.day) == (12, 25))):
+        day -= timedelta(days=1)
+    return day

@@ -26,7 +26,7 @@ import requests
 
 logger = logging.getLogger("valuescope.portfolio.fmp")
 
-from .portfolio_db import DB_PATH
+from .portfolio_db import current_path
 
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "")
 FMP_BASE = "https://financialmodelingprep.com/api/v3"
@@ -43,7 +43,7 @@ _ETF_INDUSTRY = {
 # ── Cache helpers ─────────────────────────────────────────
 
 def _ensure_table(db_path=None):
-    with sqlite3.connect(db_path or DB_PATH) as conn:
+    with sqlite3.connect(db_path or current_path()) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS industry_cache (
                 ticker     TEXT PRIMARY KEY,
@@ -57,7 +57,7 @@ def _ensure_table(db_path=None):
 def _get_cached(ticker, db_path=None):
     """Return (sector, industry) from cache if fresh, else None."""
     try:
-        with sqlite3.connect(db_path or DB_PATH) as conn:
+        with sqlite3.connect(db_path or current_path()) as conn:
             row = conn.execute(
                 "SELECT sector, industry, fetched_at FROM industry_cache WHERE ticker=?",
                 (ticker,),
@@ -73,7 +73,7 @@ def _get_cached(ticker, db_path=None):
 
 def _cache_result(ticker, sector, industry, db_path=None):
     try:
-        with sqlite3.connect(db_path or DB_PATH) as conn:
+        with sqlite3.connect(db_path or current_path()) as conn:
             conn.execute("""
                 INSERT INTO industry_cache (ticker, sector, industry, fetched_at)
                 VALUES (?, ?, ?, datetime('now','localtime'))
@@ -208,7 +208,7 @@ def _get_all_cached(tickers, db_path=None):
     if not tickers:
         return {}
     try:
-        with sqlite3.connect(db_path or DB_PATH) as conn:
+        with sqlite3.connect(db_path or current_path()) as conn:
             placeholders = ','.join('?' for _ in tickers)
             rows = conn.execute(
                 f"SELECT ticker, sector, industry, fetched_at FROM industry_cache "
