@@ -18,11 +18,17 @@ import threading
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from backend.services.portfolio_calendar import opening_day
 
 logger = logging.getLogger("valuescope.snapshot_scheduler")
 
 _CN = ZoneInfo("Asia/Shanghai")
 _RUN_HOUR, _RUN_MINUTE = 6, 10  # 06:10 Beijing — after the local cron's 06:05
+
+
+def _closing_morning(now):
+    day = now.date() - timedelta(days=1)
+    return day == opening_day(day.year + 1)
 
 
 def _seconds_until_next_run() -> float:
@@ -34,7 +40,8 @@ def _seconds_until_next_run() -> float:
 
 
 def _snapshot_all_users() -> None:
-    from backend.services.portfolio_db import get_conn
+    from backend.services.portfolio_db import get_conn, init_db
+    init_db()
     from backend.services.portfolio_snapshot import take_snapshot
 
     conn = get_conn()
@@ -42,7 +49,7 @@ def _snapshot_all_users() -> None:
         users = [r[0] for r in conn.execute("""
             SELECT DISTINCT user_id FROM positions WHERE status='open'
             UNION
-            SELECT DISTINCT user_id FROM cash_balances WHERE balance > 0
+            SELECT DISTINCT user_id FROM cash_balances WHERE balance != 0
         """).fetchall()]
     finally:
         conn.close()
@@ -57,6 +64,13 @@ def _snapshot_all_users() -> None:
 
 
 def _loop() -> None:
+    # Recover one missed year-end job on a restart before Asian markets open.
+    now = datetime.now(_CN)
+    if _closing_morning(now) and (6, 10) <= (now.hour, now.minute) < (9, 0):
+        try:
+            _snapshot_all_users()
+        except Exception:
+            logger.exception("Year-end catch-up failed")
     while True:
         wait = _seconds_until_next_run()
         logger.info("Next snapshot run in %.1f hours", wait / 3600)
@@ -65,7 +79,16 @@ def _loop() -> None:
             _snapshot_all_users()
         except Exception:
             logger.exception("Snapshot run crashed — scheduler continues")
-        time.sleep(120)  # don't double-fire within the same minute
+        if _closing_morning(datetime.now(_CN)):
+            # Missing prices/FX: retry once. Existing snapshots short-circuit
+            # before the quote requests, even with multiple workers.
+            time.sleep(300)
+            if datetime.now(_CN).hour < 9:
+                try:
+                    _snapshot_all_users()
+                except Exception:
+                    logger.exception("Year-end retry failed")
+        time.sleep(120)
 
 
 def start_scheduler() -> None:

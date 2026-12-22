@@ -19,7 +19,9 @@ import os
 import shutil
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
+from math import isfinite
+from backend.services.portfolio_calendar import opening_day
 from pathlib import Path
 
 # Ensure project root is on path for imports
@@ -62,6 +64,12 @@ def take_snapshot(dry_run=False, user_id: str = "local", force: bool = False):
         print(f"[{now_cn:%Y-%m-%d %H:%M}] No trading day (Sun/Mon), skipping.")
         return None
 
+    capture = now_cn.date()
+    pricing = capture - timedelta(days=1)
+    rollover = pricing == opening_day(pricing.year + 1)
+    if rollover and not force and not 6 <= now_cn.hour < 9:
+        print("Year-end close requires the Beijing morning pricing window.")
+        return None
     init_db()
     ts = now_cn.strftime("%Y-%m-%d %H:%M:%S")
     print(f"\n{'='*55}")
@@ -70,19 +78,35 @@ def take_snapshot(dry_run=False, user_id: str = "local", force: bool = False):
 
     conn = get_conn()
 
+    today = capture.isoformat()
+    if conn.execute("SELECT 1 FROM daily_snapshots WHERE user_id=? AND date=?",
+                    (user_id, today)).fetchone() or (force and conn.execute(
+            "SELECT 1 FROM daily_snapshots WHERE user_id=?", (user_id,)).fetchone()):
+        conn.close()
+        return None  # onboarding only, never replace a scheduled close or stamp later flows
+    if force:
+        pricing = capture
+        rollover = False
+    if rollover and conn.execute(
+        "SELECT 1 FROM ytd_baseline_prices WHERE user_id=? AND year=? AND date>? LIMIT 1",
+        (user_id, pricing.year + 1, pricing.isoformat())).fetchone():
+        print("Year-end book has already changed. Reconcile before closing.")
+        conn.close()
+        return None
+    data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+    unavailable = set()
     # ── FX rates ──
     fx = {"CNY": 1.0}
     for cur in ("USD", "HKD", "JPY"):
         rate = fetch_fx_rate(cur)
-        if rate and rate > 0:
+        if rate and isfinite(rate) and rate > 0:
             fx[cur] = rate
-            if not dry_run:
-                upsert_fx(conn, cur, rate)
         else:
             row = conn.execute(
                 "SELECT rate_to_cny FROM fx_rates WHERE currency=?", (cur,)
             ).fetchone()
-            if row:
+            unavailable.add(cur)
+            if row and row[0] > 0:
                 fx[cur] = row[0]
                 print(f"  WARN: live FX failed for {cur}, using DB fallback {row[0]}")
             else:
@@ -131,7 +155,7 @@ def take_snapshot(dry_run=False, user_id: str = "local", force: bool = False):
         rate = fx.get(currency, 1.0)
 
         price = _fetched[i]
-        if price is None:
+        if price is None or not isfinite(price) or price <= 0:
             price = cost_price
             stale_count += 1
 
@@ -155,13 +179,56 @@ def take_snapshot(dry_run=False, user_id: str = "local", force: bool = False):
         conn.close()
         return None
 
+    # Recheck under the write lock. A second worker must not consume
+    # new flows after somebody else won the day's INSERT OR IGNORE.
+    conn.execute("BEGIN IMMEDIATE")
+    if conn.execute("PRAGMA data_version").fetchone()[0] != data_version:
+        # Shared quote/FX tables may change independently. Compare book rows.
+        current = conn.execute("SELECT ticker,name,market,broker,currency,quantity,cost_price "
+                               "FROM positions WHERE status='open' AND user_id=?", (user_id,)).fetchall()
+        if current != positions:
+            conn.close()
+            return None
+    if conn.execute("SELECT 1 FROM daily_snapshots WHERE user_id=? AND date=?", (user_id, today)).fetchone():
+        conn.close()
+        return None
+    if rollover:
+        from backend.services.portfolio_prices import is_price_stale, get_price_as_of
+        currencies = {p['currency'] for p in positions}
+        for table, col in [('cash_balances', 'balance'), ('margin_balances', 'amount')]:
+            currencies.update(r[0] for r in conn.execute(
+                f"SELECT currency FROM {table} WHERE user_id=? AND {col}<>0", (user_id,)))
+        if (stale_count or currencies - (fx.keys() - unavailable)
+                or any(is_price_stale(t) or (get_price_as_of(t) or pricing.isoformat()) != pricing.isoformat()
+                       for t in _tickers)):
+            print("Year-end close incomplete: missing or stale quote/FX. Retry required.")
+            conn.close()
+            return None
+    for cur, rate in fx.items():
+        if cur != 'CNY' and cur not in unavailable and not dry_run:
+            upsert_fx(conn, cur, rate)
     # ── Cash (IBKR-style: negative balance = margin loan) ──
     pos_cash = 0.0
     neg_cash = 0.0  # margin loans expressed as negative cash
     cash_ccy: dict[str, float] = {}  # signed CNY exposure by currency
-    for row in conn.execute("SELECT currency, balance FROM cash_balances WHERE user_id=?", (user_id,)):
-        v = row["balance"] * fx.get(row["currency"], 1.0)
-        cash_ccy[row["currency"]] = cash_ccy.get(row["currency"], 0.0) + v
+    balances = {(r[0], r[1]): r[2] for r in conn.execute(
+        "SELECT account,currency,balance FROM cash_balances WHERE user_id=?", (user_id,))}
+    after_close = 0.0
+    if rollover:
+        # A Jan 1 deposit entered between the close and the job is not
+        # part of Dec 31 cash. It stays pending for the next unit roll.
+        for broker, cur, amount, cny, linked in conn.execute(
+                "SELECT broker,currency,amount,amount_cny,cash_linked FROM deposit_history "
+                "WHERE user_id=? AND unitized_on IS NULL AND deposit_date>?",
+                (user_id, pricing.isoformat())):
+            if not linked or amount is None:
+                conn.close()
+                return None  # cannot reconstruct an unlinked cash correction
+            balances[broker, cur] = balances.get((broker, cur), 0) - amount
+            after_close += cny
+    for (_, currency), balance in balances.items():
+        v = balance * fx.get(currency, 1.0)
+        cash_ccy[currency] = cash_ccy.get(currency, 0.0) + v
         if v >= 0:
             pos_cash += v
         else:
@@ -194,17 +261,17 @@ def take_snapshot(dry_run=False, user_id: str = "local", force: bool = False):
     print(f"Unrealized:   ¥{_fmt(total_pnl_cny)} ({pnl_pct:+.1f}%)")
 
     # ── Capital ──
-    capital = compute_capital(conn, fx, user_id=user_id)
+    capital = compute_capital(conn, fx, user_id=user_id) - after_close
     print(f"Capital:      ¥{_fmt(capital)}")
 
     # ── Write snapshot ──
-    today = now_cn.strftime("%Y-%m-%d")
+    flow_end = pricing.isoformat() if rollover else today
     market_json = json.dumps(market_mv, ensure_ascii=False)
     print(f"Market MV:    {market_json}")
 
     # ── TWR unitization. Inception seeds unit_nav at NAV/Capital so the
     #    series continues the legacy performance curve without a seam ──
-    unit_res = roll_units(conn, user_id, today, net_assets, capital=capital)
+    unit_res = roll_units(conn, user_id, today, net_assets, capital=capital, flow_end=flow_end)
     units, unit_nav = unit_res if unit_res else (None, None)
     if unit_nav is not None:
         print(f"Unit NAV:     {unit_nav:.4f}  ({units:,.0f} units)")
@@ -213,35 +280,29 @@ def take_snapshot(dry_run=False, user_id: str = "local", force: bool = False):
         print(f"\n[DRY RUN] Would write snapshot for {today}")
     else:
         market_pnl_json = json.dumps(market_pnl, ensure_ascii=False)
-        upsert_snapshot(conn, today, total_assets, net_assets,
+        inserted = upsert_snapshot(conn, today, total_assets, net_assets,
                         equity_mv, cash_cny, total_leverage, total_pnl_cny,
                         market_data=market_json, capital=capital,
                         market_pnl=market_pnl_json, user_id=user_id,
                         units=units, unit_nav=unit_nav,
                         fx_json=json.dumps(fx),
-                        cash_json=json.dumps(cash_ccy, ensure_ascii=False))
+                        cash_json=json.dumps(cash_ccy, ensure_ascii=False),
+                        priced_on=pricing.isoformat())
+        if not inserted:
+            conn.close()
+            return None
 
         # Flows are only "spent" once the snapshot that priced them exists
         if units is not None:
-            n_flows = mark_flows_unitized(conn, user_id, today)
+            n_flows = mark_flows_unitized(conn, user_id, today, flow_end=flow_end)
             if n_flows:
                 print(f"Flows rolled: {n_flows}")
 
-        # Auto-create YTD baselines if none exist for current year
-        from backend.services.portfolio_db import get_ytd_baselines, record_ytd_baselines
-        current_year = now_cn.year
-        existing = get_ytd_baselines(conn, current_year, user_id=user_id)
-        if not existing and positions:
-            ticker_data = {}
-            for i, pos in enumerate(positions):
-                p = _fetched[i] if _fetched[i] is not None else pos["cost_price"]
-                # Keyed per (ticker, broker) — same ticker across accounts
-                # gets one baseline each (qty/cost differ per account).
-                ticker_data[(pos["ticker"], pos["broker"])] = (
-                    p, pos["currency"], pos["quantity"], pos["cost_price"]
-                )
-            record_ytd_baselines(conn, current_year, ticker_data, today, user_id=user_id)
-            print(f"  Auto-recorded YTD baselines for {current_year} ({len(ticker_data)} tickers)")
+        if rollover and positions:
+            from backend.services.portfolio_db import record_ytd_baselines
+            rows = {(p["ticker"], p["broker"]): (price, p["currency"], p["quantity"], p["cost_price"])
+                    for p, price in zip(positions, _fetched)}
+            record_ytd_baselines(conn, pricing.year + 1, rows, pricing.isoformat(), user_id=user_id)
 
         conn.commit()
         print(f"\n✓ Snapshot saved for {today}")

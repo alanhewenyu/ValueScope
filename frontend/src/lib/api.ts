@@ -57,7 +57,8 @@ async function fetchAPI<T>(path: string, options?: RequestInit & { timeoutMs?: n
     if (cached !== undefined) return cached;
   }
   const timeoutMs = options?.timeoutMs ?? 30000;
-  const retries = options?.retries ?? 1;
+  const writingPortfolio = path.startsWith("/api/portfolio/") && (options?.method ?? "GET") !== "GET";
+  const retries = writingPortfolio ? 0 : options?.retries ?? 1;
   const externalSignal = options?.signal;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -860,6 +861,13 @@ export interface PortfolioHolding {
 }
 
 export interface PortfolioSummary {
+  report_year?: number;
+  year_open_date?: string | null;
+  unit_nav_priced_on?: string | null;
+  year_gap?: boolean;
+  has_records?: boolean;
+  ytd_missing?: number;
+  ytd_net_pnl?: number | null;
   unit_nav?: number | null;      // TWR unit NAV (fund-style), null before T0
   unit_nav_date?: string | null;
   unit_nav_est?: number | null;  // live intraday estimate (display only)
@@ -876,7 +884,7 @@ export interface PortfolioSummary {
   total_cost_cny: number;
   total_pnl_pct: number;
   daily_pnl_cny: number;
-  ytd_pnl_cny: number;
+  ytd_pnl_cny: number | null;
 }
 
 export interface CashBalance {
@@ -890,6 +898,7 @@ export interface PortfolioData {
   fx: Record<string, number>;
   cash: CashBalance[];
   summary: PortfolioSummary;
+  ytd_realized_by_ticker?: Record<string, number>;
   ytd_realized_by_market?: Record<string, number>;
 }
 
@@ -920,6 +929,7 @@ export interface ClosedTrade {
 }
 
 export interface Snapshot {
+  priced_on?: string;
   date: string;
   total_assets: number | null;
   net_assets: number | null;
@@ -944,6 +954,7 @@ export interface MarginBalance {
 }
 
 export interface PositionInput {
+  previous_broker?: string;
   ticker: string;
   name: string;
   market: string;
@@ -1179,6 +1190,16 @@ export async function updateCash(data: CashInput): Promise<{ ok: boolean }> {
 export async function deleteCash(account: string, currency: string): Promise<{ ok: boolean }> {
   return fetchAPI<{ ok: boolean }>(`/api/portfolio/cash/${encodeURIComponent(account)}/${encodeURIComponent(currency)}`, {
     method: "DELETE",
+  });
+}
+
+export async function bookTrade(data: PositionInput & {
+  side: "buy" | "sell"; price: number; fee: number; expected_qty: number;
+  expected_cost: number; fx: number; credit_cash?: boolean; diluted?: boolean;
+  cash_currency: string;
+}) {
+  return fetchAPI<{ ok: boolean }>("/api/portfolio/trade", {
+    method: "POST", body: JSON.stringify(data), retries: 0,
   });
 }
 

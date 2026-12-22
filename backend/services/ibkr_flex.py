@@ -506,11 +506,16 @@ def _book_sell(conn, pos_row, sells: list[dict], sold: float, user_id: str) -> d
     except Exception:
         rate = 1.0
     realized_cny = realized * rate
-    ytd_locked = compute_locked_ytd_cny(
+    from backend.services.portfolio_calendar import book_day
+    from backend.services.portfolio_db import average_sale
+    year = int(sells[-1]["date"][:4]) if sells[-1]["date"] else book_day().year
+    native = average_sale(conn, user_id, pos_row["ticker"], pos_row["broker"],
+                          year, pos_row["quantity"], sold, realized)
+    ytd_locked = native * rate if native is not None else compute_locked_ytd_cny(
         conn, ticker=pos_row["ticker"], broker=pos_row["broker"],
         market=pos_row["market"], currency=pos_row["currency"],
         quantity=sold, close_price=avg_px, realized_pnl=realized,
-        realized_pnl_cny=realized_cny, user_id=user_id)
+        realized_pnl_cny=realized_cny, user_id=user_id, year=year)
     insert_closed_trade(
         conn, ticker=pos_row["ticker"], name=pos_row["name"],
         market=pos_row["market"], broker=pos_row["broker"],
@@ -636,6 +641,11 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
                 sold = -sum(t["quantity"] for t in sells)
                 if abs(sold - (-delta)) > _QTY_TOL:
                     skipped.append({**it, "reason": "no_trade_details"})
+                    continue
+                # Never combine fills from two fiscal years at a blended
+                # price or post a late December execution to January.
+                if len({t["date"][:4] for t in sells}) > 1:
+                    skipped.append({**it, "reason": "multiple_trade_years"})
                     continue
                 _book_sell(conn, pos_row, sells, sold, user_id)
                 if target_qty > _QTY_TOL:

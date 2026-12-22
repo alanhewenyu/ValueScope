@@ -32,6 +32,8 @@ def held_ytd(price: float, cost: float, qty: float,
     b_qty = baseline.get('quantity')
     b_cost = baseline.get('cost_price')
     pnl = (price - cost) * qty
+    if uses_avg_cost and baseline.get("remaining_gain") is not None:
+        return pnl - baseline["remaining_gain"]
     if uses_avg_cost and b_qty is not None and qty < b_qty:
         return (price - bp) * qty
     if b_qty is not None and b_cost is not None:

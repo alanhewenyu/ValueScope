@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Any
 
 import logging
+from backend.services.portfolio_calendar import book_day
 
 logger = logging.getLogger("valuescope.portfolio")
 
@@ -211,7 +212,7 @@ CREATE TABLE IF NOT EXISTS ytd_baseline_prices (
     UNIQUE(year, ticker, broker, user_id)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_ticker_broker ON positions(ticker, broker);
+
 CREATE INDEX IF NOT EXISTS idx_positions_market ON positions(market);
 CREATE INDEX IF NOT EXISTS idx_positions_broker ON positions(broker);
 CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
@@ -252,7 +253,10 @@ def _migrate_margin_multi_currency(conn):
     if not row:
         return
     ddl = row[0] if isinstance(row, (tuple, list)) else row['sql']
-    if 'UNIQUE(broker, category, currency)' in ddl:
+    # A multi-user table already carries the currency and owner. Rebuilding
+    # it via the single-user layout on restart loses owners and merges rows.
+    if ('UNIQUE(broker, category, currency)' in ddl or
+            'user_id' in {r[1] for r in conn.execute('PRAGMA table_info(margin_balances)')}):
         return
     conn.execute("""
         CREATE TABLE IF NOT EXISTS margin_balances_new (
@@ -304,6 +308,13 @@ def _migrate_snapshot_realized_pnl(conn):
         conn.execute("ALTER TABLE daily_snapshots ADD COLUMN realized_pnl_cny REAL")
     except sqlite3.OperationalError:
         pass
+    if 'user_id' in {r[1] for r in conn.execute('PRAGMA table_info(daily_snapshots)')}:
+        # Never combine accounts on the same calendar day.
+        conn.execute("""UPDATE daily_snapshots AS s SET realized_pnl_cny=(
+            SELECT COALESCE(SUM(t.realized_pnl_cny),0) FROM closed_trades t
+            WHERE t.user_id=s.user_id AND (t.close_date IS NULL OR t.close_date<=date(s.date,'-1 day'))
+        ) WHERE s.realized_pnl_cny IS NULL""")
+        return
     nulls = conn.execute(
         "SELECT date FROM daily_snapshots WHERE realized_pnl_cny IS NULL"
     ).fetchall()
@@ -402,7 +413,7 @@ def _migrate_stock_pnl_add_market_pk(conn):
 
 def _migrate_backfill_stock_pnl_ytd_base(conn):
     """Backfill snapshot_stock_pnl for the YTD base date."""
-    cur_year = datetime.now().year
+    cur_year = book_day().year
     row = conn.execute(
         "SELECT MAX(date) FROM snapshot_market_detail WHERE date < ?",
         (f'{cur_year}-01-01',)).fetchone()
@@ -475,12 +486,18 @@ def init_db(db_path: str | None = None) -> None:
         _migrate_snapshot_realized_pnl(conn)
         _migrate_snapshot_stock_pnl(conn)
         _migrate_backfill_realized_pnl_cny(conn)
-        _migrate_backfill_market_detail(conn)
+        legacy = 'user_id' not in {r[1] for r in conn.execute('PRAGMA table_info(daily_snapshots)')}
+        if legacy:
+            _migrate_backfill_market_detail(conn)
         _migrate_ytd_add_qty_cost(conn)
         _migrate_stock_pnl_add_market_pk(conn)
-        _migrate_backfill_stock_pnl_ytd_base(conn)
+        if legacy:
+            _migrate_backfill_stock_pnl_ytd_base(conn)
         _migrate_seed_account_settings(conn)
         _migrate_add_user_id(conn)
+        # The user-scoped UNIQUE constraint supersedes the original global
+        # index, which used to be recreated on the second init_db().
+        conn.execute("DROP INDEX IF EXISTS idx_positions_ticker_broker")
         _migrate_add_cost_method(conn)
         _migrate_ytd_baseline_broker(conn)
         _migrate_snapshot_unique_per_user(conn)
@@ -689,6 +706,8 @@ def _migrate_twr_columns(conn):
       CNY-converted value used by capital totals and the unit engine).
     """
     for table, col, ddl in [
+        ("daily_snapshots", "priced_on", "priced_on TEXT"),
+        ("ytd_baseline_prices", "remaining_gain", "remaining_gain REAL"),
         ("daily_snapshots", "units", "units REAL"),
         ("daily_snapshots", "unit_nav", "unit_nav REAL"),
         ("deposit_history", "currency", "currency TEXT NOT NULL DEFAULT 'CNY'"),
@@ -797,12 +816,12 @@ def pending_flows(conn: sqlite3.Connection, user_id: str,
     return conn.execute(" ".join(sql), params).fetchall()
 
 
-def mark_flows_unitized(conn: sqlite3.Connection, user_id: str, date: str) -> int:
+def mark_flows_unitized(conn: sqlite3.Connection, user_id: str, date: str, *, flow_end: str | None = None) -> int:
     """Stamp the flows this snapshot's roll consumed. Call after the
     snapshot row is written (never on a dry run) — until stamped, a flow
     keeps being added back by the live estimate and re-enters the next
     roll."""
-    ids = [r[0] for r in pending_flows(conn, user_id, upto_date=date,
+    ids = [r[0] for r in pending_flows(conn, user_id, upto_date=flow_end or date,
                                        restamp_date=date)]
     if ids:
         conn.execute(
@@ -812,7 +831,8 @@ def mark_flows_unitized(conn: sqlite3.Connection, user_id: str, date: str) -> in
 
 
 def roll_units(conn: sqlite3.Connection, user_id: str, date: str,
-               net_assets: float, capital: float | None = None) -> tuple[float, float] | None:
+               net_assets: float, capital: float | None = None, *,
+               flow_end: str | None = None) -> tuple[float, float] | None:
     """Fund-style unitization step for one snapshot day.
 
     unit_nav_D = (net_assets_D − net_flow_D) / units_prev   (flows priced at
@@ -843,7 +863,7 @@ def roll_units(conn: sqlite3.Connection, user_id: str, date: str,
         return _inception(net_assets, capital)
 
     prev_units = prev[1]
-    flow = sum(amt for _id, amt in pending_flows(conn, user_id, upto_date=date,
+    flow = sum(amt for _id, amt in pending_flows(conn, user_id, upto_date=flow_end or date,
                                                  restamp_date=date))
 
     unit_nav = (net_assets - flow) / prev_units
@@ -1018,6 +1038,9 @@ def add_deposit_record(conn: sqlite3.Connection, broker: str,
     account_settings totals. amount is the original-currency value; with
     update_cash the matching cash balance moves in the same transaction so
     the flow ledger and cash can't drift apart."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capital_base'").fetchone() and conn.execute(
+            "SELECT 1 FROM capital_base WHERE user_id=?", (user_id,)).fetchone():
+        compute_capital(conn, {}, user_id)  # initialise legacy cursor before inserting
     if amount is None:
         amount = amount_cny / fx_rate if fx_rate else amount_cny
     conn.execute("""
@@ -1090,9 +1113,7 @@ def compute_capital(conn: sqlite3.Connection, fx: dict[str, float],
     they belong, instead of leaking into "本金" via the cash term as the
     legacy cost-mode formula allowed. capital_mode is legacy metadata now.
 
-    Edge: flows dated the same day as the freeze are excluded (assumed
-    already inside the frozen value) — enter same-day flows after freezing
-    with the next day's date if they happen post-freeze.
+    A ledger cursor distinguishes later flows from the opening balance.
     """
     conn.execute("""
         CREATE TABLE IF NOT EXISTS capital_base (
@@ -1101,23 +1122,31 @@ def compute_capital(conn: sqlite3.Connection, fx: dict[str, float],
             base_date TEXT NOT NULL
         )
     """)
+    conn.execute("CREATE TABLE IF NOT EXISTS capital_cursor "
+                 "(user_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL)")
     row = conn.execute(
         "SELECT base_cny, base_date FROM capital_base WHERE user_id=?", (user_id,)
     ).fetchone()
     if row is None:
         # One-time freeze: the legacy dual-mode value becomes the opening
         # paid-in capital (same continuity trick as the TWR unit seed)
-        from zoneinfo import ZoneInfo
         base = _compute_capital_legacy(conn, fx, user_id)
-        today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+        today = book_day().isoformat()
         conn.execute("INSERT OR IGNORE INTO capital_base (user_id, base_cny, base_date) VALUES (?, ?, ?)",
                      (user_id, base, today))
+        conn.execute("INSERT OR IGNORE INTO capital_cursor SELECT ?, COALESCE(MAX(id),0) "
+                     "FROM deposit_history WHERE user_id=?", (user_id, user_id))
         return base
     base_cny, base_date = row[0], row[1]
+    # Existing accounts keep the published total. New ledger rows (including
+    # late entries dated before base_date) move capital exactly once.
+    conn.execute("INSERT OR IGNORE INTO capital_cursor SELECT ?, COALESCE(MAX(id),0) "
+                 "FROM deposit_history WHERE user_id=?", (user_id, user_id))
+    cursor = conn.execute("SELECT last_id FROM capital_cursor WHERE user_id=?", (user_id,)).fetchone()[0]
     flows = conn.execute(
         "SELECT COALESCE(SUM(amount_cny), 0) FROM deposit_history "
-        "WHERE user_id=? AND deposit_date IS NOT NULL AND deposit_date > ?",
-        (user_id, base_date)).fetchone()[0]
+        "WHERE user_id=? AND deposit_date IS NOT NULL AND deposit_date != '' AND (deposit_date > ? OR id > ?)",
+        (user_id, base_date, cursor)).fetchone()[0]
     return base_cny + flows
 
 
@@ -1241,13 +1270,14 @@ def get_open_tickers(conn: sqlite3.Connection, user_id: str = 'local') -> list[d
 def upsert_position(conn: sqlite3.Connection, ticker: str, name: str, market: str,
                     broker: str, currency: str, quantity: float, cost_price: float,
                     user_id: str = 'local') -> None:
+    day = book_day()
     is_new = conn.execute(
         "SELECT 1 FROM positions WHERE ticker=? AND broker=? AND user_id=? LIMIT 1",
         (ticker, broker, user_id)).fetchone() is None
     conn.execute("""
         INSERT INTO positions (ticker, name, market, broker, currency, quantity, cost_price,
                                status, updated_at, created_at, user_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'open', datetime('now','localtime'), datetime('now','localtime'), ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'open', datetime('now','localtime'), ?, ?)
         ON CONFLICT(ticker, broker, user_id) DO UPDATE SET
             name = excluded.name, market = excluded.market,
             currency = excluded.currency, quantity = excluded.quantity,
@@ -1256,21 +1286,21 @@ def upsert_position(conn: sqlite3.Connection, ticker: str, name: str, market: st
                 WHEN positions.quantity != excluded.quantity
                   OR abs(positions.cost_price - excluded.cost_price) > 0.0001
                 THEN datetime('now','localtime') ELSE positions.updated_at END
-    """, (ticker, name, market, broker, currency, quantity, cost_price, user_id))
+    """, (ticker, name, market, broker, currency, quantity, cost_price, day.isoformat(), user_id))
     if is_new:
         # Baseline lifecycle: a brand-new position (incl. re-buy after a full
         # close this year) starts YTD from cost. Replace any stale baseline —
         # past sales' YTD attribution is locked on closed_trades at sell time,
         # so refreshing the baseline can't corrupt it.
-        year = datetime.now().year
+        year = day.year
         conn.execute(
             "DELETE FROM ytd_baseline_prices WHERE year=? AND ticker=? AND broker=? AND user_id=?",
             (year, ticker, broker, user_id))
         conn.execute("""
             INSERT INTO ytd_baseline_prices
                 (year, ticker, broker, price, currency, date, quantity, cost_price, user_id)
-            VALUES (?, ?, ?, ?, ?, date('now', 'localtime'), ?, ?, ?)
-        """, (year, ticker, broker, cost_price, currency, quantity, cost_price, user_id))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (year, ticker, broker, cost_price, currency, day.isoformat(), quantity, cost_price, user_id))
 
 
 def insert_closed_trade(conn: sqlite3.Connection, ticker: str | None, name: str,
@@ -1342,16 +1372,17 @@ def upsert_snapshot(conn: sqlite3.Connection, date: str, total_assets: float,
                     units: float | None = None,
                     unit_nav: float | None = None,
                     fx_json: str | None = None,
-                    cash_json: str | None = None) -> None:
+                    cash_json: str | None = None,
+                    priced_on: str | None = None) -> bool:
     """Record daily snapshot — first write of the day wins (no overwrite)."""
-    conn.execute("""
+    cur = conn.execute("""
         INSERT OR IGNORE INTO daily_snapshots
             (date, total_assets, net_assets, equity_mv_cny, cash_cny,
              leverage_cny, total_pnl_cny, market_data, capital, market_pnl,
-             realized_pnl_cny, created_at, user_id, units, unit_nav, fx_json, cash_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'), ?, ?, ?, ?, ?)
+             realized_pnl_cny, created_at, user_id, units, unit_nav, fx_json, cash_json, priced_on)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'), ?, ?, ?, ?, ?, ?)
     """, (date, total_assets, net_assets, equity_mv, cash, leverage, total_pnl,
-          market_data, capital, market_pnl, realized_pnl_cny, user_id, units, unit_nav, fx_json, cash_json))
+          market_data, capital, market_pnl, realized_pnl_cny, user_id, units, unit_nav, fx_json, cash_json, priced_on))
 
     if market_pnl:
         conn.execute("""
@@ -1378,6 +1409,9 @@ def upsert_snapshot(conn: sqlite3.Connection, date: str, total_assets: float,
             """, (date, sp['ticker'], sp.get('name'), sp.get('market', ''), sp.get('pnl_cny', 0), user_id))
 
 
+    return cur.rowcount == 1
+
+
 # ── YTD baselines ──
 
 def get_ytd_baselines(conn: sqlite3.Connection, year: int,
@@ -1388,13 +1422,13 @@ def get_ytd_baselines(conn: sqlite3.Connection, year: int,
     appear under (ticker, '') — callers fall back to that key.
     """
     rows = conn.execute(
-        "SELECT ticker, broker, price, quantity, cost_price "
+        "SELECT ticker, broker, price, quantity, cost_price, remaining_gain "
         "FROM ytd_baseline_prices WHERE year = ? AND user_id = ?",
         (year, user_id)).fetchall()
     result = {}
     for r in rows:
         result[(r[0], r[1])] = {
-            'price': r[2], 'quantity': r[3], 'cost_price': r[4],
+            'price': r[2], 'quantity': r[3], 'cost_price': r[4], 'remaining_gain': r[5],
         }
     return result
 
@@ -1411,6 +1445,25 @@ def record_ytd_baselines(conn: sqlite3.Connection, year: int, ticker_data: dict,
                 (year, ticker, broker, price, currency, date, quantity, cost_price, user_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (year, ticker, broker, price, currency, date, qty, cost, user_id))
+
+
+def average_sale(conn, user_id, ticker, broker, year, before, sold, realized):
+    """Allocate the remaining pre-year gain pro rata across average-cost shares.
+    Call exactly once inside the transaction booking the sale. Never rewrite
+    opening quantity/price. New buys carry no pre-year gain.
+    """
+    row = conn.execute(
+        "SELECT price,quantity,cost_price,remaining_gain FROM ytd_baseline_prices "
+        "WHERE user_id=? AND ticker=? AND broker=? AND year=?",
+        (user_id, ticker, broker, year)).fetchone()
+    if not row or row[1] is None or row[2] is None or not 0 < sold <= before:
+        return None
+    gain = row[3] if row[3] is not None else (row[0] - row[2]) * min(before, row[1])
+    share = gain * sold / before
+    conn.execute("UPDATE ytd_baseline_prices SET remaining_gain=? "
+                 "WHERE user_id=? AND ticker=? AND broker=? AND year=?",
+                 (gain - share, user_id, ticker, broker, year))
+    return realized - share
 
 
 def compute_locked_ytd_cny(conn: sqlite3.Connection, ticker: str | None, broker: str,
@@ -1437,7 +1490,7 @@ def compute_locked_ytd_cny(conn: sqlite3.Connection, ticker: str | None, broker:
     else the stored fx_rates table.
     """
     if year is None:
-        year = datetime.now().year
+        year = book_day().year
     baseline = None
     if ticker:
         row = conn.execute(

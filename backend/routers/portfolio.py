@@ -9,6 +9,8 @@ public deployment unaffected.
 from __future__ import annotations
 
 import csv
+from datetime import date
+from backend.services.portfolio_calendar import book_day, opening_day, priced_on
 import io
 import logging
 import os
@@ -16,15 +18,31 @@ import sqlite3
 import threading
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query, UploadFile, File, Depends
+from fastapi import Request as APIRequest, APIRouter, HTTPException, Query, UploadFile, File, Depends
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, FiniteFloat
+from typing import Literal
 
 from backend.routers.auth import get_current_user
 
 logger = logging.getLogger("valuescope.portfolio.api")
 
-router = APIRouter()
+def _portfolio_access(request: APIRequest, user_id: str = Depends(get_current_user)):
+    """Keep the single-owner local workflow, require identity on Railway."""
+    if not (os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("PORTFOLIO_REQUIRE_AUTH") == "1"):
+        return
+    route = request.scope["route"].name
+    if route == "download_import_template":
+        return  # public static example, includes no account data
+    if not user_id or user_id == "local":
+        raise HTTPException(401, "Sign in to use Portfolio Tracker")
+    if route == "switch_portfolio":
+        raise HTTPException(403, "Database switching is local only")
+    if route.startswith("ibkr_recon") and user_id != os.getenv("IBKR_OWNER_USER_ID"):
+        raise HTTPException(403, "Local or designated owner only")
+
+
+router = APIRouter(dependencies=[Depends(_portfolio_access)])
 
 # ── Helpers ──────────────────────────────────────────────
 
@@ -59,10 +77,11 @@ class PositionIn(BaseModel):
     name: str
     market: str
     broker: str
-    quantity: float
-    cost_price: float
+    quantity: FiniteFloat = Field(gt=0)
+    cost_price: FiniteFloat
     currency: str = "CNY"
     status: str = "open"
+    previous_broker: str | None = None
 
 
 class CashIn(BaseModel):
@@ -83,12 +102,12 @@ class AccountSettingIn(BaseModel):
 
 class DepositRecordIn(BaseModel):
     broker: str
-    amount_cny: float  # signed: deposit > 0, withdrawal < 0
-    fx_rate: float = 1.0
+    amount_cny: FiniteFloat  # signed: deposit > 0, withdrawal < 0
+    fx_rate: FiniteFloat = Field(default=1.0, gt=0)
     deposit_date: str = ""
     notes: str = ""
     currency: str = "CNY"
-    amount: Optional[float] = None  # original-currency amount (defaults to amount_cny / fx_rate)
+    amount: Optional[FiniteFloat] = None  # original-currency amount (defaults to amount_cny / fx_rate)
     update_cash: bool = False  # also move the matching cash balance
 
 
@@ -129,7 +148,7 @@ def portfolio_status(user_id: Optional[str] = Depends(get_current_user)):
         init_db(path)
         logger.info("Auto-created portfolio DB for user %s at %s", user_id, path)
     exists = os.path.exists(path)
-    return {"available": exists, "db_path": path if exists else None}
+    return {"available": exists}
 
 
 @router.get("/portfolios")
@@ -174,6 +193,17 @@ def upsert_position_api(pos: PositionIn, user_id: str = Depends(get_current_user
     from backend.services.portfolio_db import init_db, upsert_position, get_conn
     init_db()
     with get_conn() as conn:
+        if pos.previous_broker and pos.previous_broker != pos.broker:
+            conn.execute("BEGIN IMMEDIATE")
+            args = (pos.broker, pos.ticker, pos.previous_broker, user_id)
+            try:
+                moved = conn.execute("UPDATE positions SET broker=? WHERE ticker=? AND broker=? AND user_id=?", args)
+                if not moved.rowcount:
+                    raise HTTPException(409, "Original position no longer exists")
+                conn.execute("UPDATE ytd_baseline_prices SET broker=? WHERE ticker=? AND broker=? AND user_id=? AND year=?",
+                             (*args, book_day().year))
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(409, "Position or opening price already exists at that broker") from exc
         upsert_position(
             conn, ticker=pos.ticker, name=pos.name, market=pos.market,
             broker=pos.broker, quantity=pos.quantity,
@@ -195,6 +225,80 @@ def delete_position_api(ticker: str, broker: str, user_id: str = Depends(get_cur
         conn.commit()
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail="Position not found")
+    return {"ok": True}
+
+
+class TradeIn(PositionIn):
+    side: Literal["buy", "sell"]
+    price: FiniteFloat = Field(gt=0)
+    fee: FiniteFloat = Field(default=0, ge=0)
+    expected_qty: FiniteFloat = Field(ge=0)
+    expected_cost: FiniteFloat
+    fx: FiniteFloat = Field(gt=0)
+    credit_cash: bool = True
+    diluted: bool = False
+    cash_currency: str
+
+
+@router.post("/trade")
+def book_trade(trade: TradeIn, user_id: str = Depends(get_current_user)):
+    """One ticket, one commit. cost_price is the confirmed remaining cost
+    (the ticket permits a broker rounding adjustment)."""
+    from backend.services import portfolio_db as db
+    path = _require_db()
+    db.init_db(path)
+    tk, br, qty = trade.ticker, trade.broker, trade.quantity
+    with db.get_conn(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        day = book_day()
+        pos = conn.execute("SELECT * FROM positions WHERE user_id=? AND ticker=? AND broker=?",
+                           (user_id, tk, br)).fetchone()
+        before = pos["quantity"] if pos else 0
+        if before != trade.expected_qty or (pos and (
+                pos["cost_price"] != trade.expected_cost or pos["currency"] != trade.currency
+                or pos["market"] != trade.market or pos["status"] != "open")):
+            raise HTTPException(409, "Position changed. Refresh before trading.")
+        settings = conn.execute("SELECT cost_method,hk_connect FROM account_settings "
+                                "WHERE user_id=? AND broker=?", (user_id, br)).fetchone()
+        average = trade.market == "基金" or bool(settings and settings[0] == "average")
+        ccy = "CNY" if settings and settings[1] and trade.market == "港股" else trade.currency
+        if ccy != trade.cash_currency or (trade.currency == "CNY" and trade.fx != 1):
+            raise HTTPException(409, "Check settlement currency")
+        amount = trade.price * qty
+        if trade.side == "buy":
+            remaining = before + qty
+            cash = -amount - trade.fee
+        else:
+            if not pos or qty > before or trade.fee > amount:
+                raise HTTPException(422, "Invalid sale quantity or fee")
+            remaining = before - qty
+            cash = amount - trade.fee
+            if trade.diluted != (not average and remaining > 0):
+                raise HTTPException(409, "Check cost method")
+            if not trade.diluted:
+                realized = cash - pos["cost_price"] * qty
+                native = db.average_sale(conn, user_id, tk, br, day.year, before,
+                                         qty, realized) if average else None
+                locked = native * trade.fx if native is not None else db.compute_locked_ytd_cny(
+                    conn, tk, br, trade.market, trade.currency, qty, trade.price, realized,
+                    realized * trade.fx, user_id, day.year)
+                db.insert_closed_trade(conn, tk, pos["name"], trade.market, br, trade.currency,
+                    realized, close_date=day.isoformat(), quantity=qty, cost_price=pos["cost_price"],
+                    close_price=trade.price, realized_pnl_cny=realized * trade.fx,
+                    ytd_pnl_cny_locked=locked, user_id=user_id)
+        if remaining:
+            cost = pos["cost_price"] if trade.side == "sell" and average else trade.cost_price
+            db.upsert_position(conn, tk, trade.name, trade.market, br, trade.currency,
+                               remaining, cost, user_id)
+        else:
+            conn.execute("DELETE FROM positions WHERE user_id=? AND ticker=? AND broker=?",
+                         (user_id, tk, br))
+        if trade.side == "buy" or trade.credit_cash:
+            if ccy != trade.currency:
+                cash *= trade.fx
+            bal = conn.execute("SELECT balance FROM cash_balances WHERE user_id=? AND account=? "
+                               "AND currency=?", (user_id, br, ccy)).fetchone()
+            db.upsert_cash(conn, br, ccy, (bal[0] if bal else 0) + cash, user_id=user_id)
     return {"ok": True}
 
 
@@ -231,7 +335,7 @@ def add_closed_trade(trade: ClosedTradeIn, user_id: str = Depends(get_current_us
             realized_pnl_cny=trade.realized_pnl_cny,
             quantity=trade.quantity,
             cost_price=trade.buy_price, close_price=trade.sell_price,
-            close_date=_dt.date.today().isoformat(),
+            close_date=book_day().isoformat(),
             ytd_pnl_cny_locked=ytd_locked,
             user_id=user_id,
         )
@@ -330,6 +434,7 @@ def merge_accounts(req: MergeAccountRequest, user_id: str = Depends(get_current_
         raise HTTPException(status_code=400, detail="Source and target must be different")
 
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         # Count affected records
         counts = {}
         for table, col in [("positions", "broker"), ("cash_balances", "account"),
@@ -348,14 +453,22 @@ def merge_accounts(req: MergeAccountRequest, user_id: str = Depends(get_current_
             if cur.fetchone()[0] == 0:
                 raise HTTPException(status_code=404, detail=f"Account '{req.source}' not found")
 
-        # Rename all records from source to target
-        for table, col in [("positions", "broker"), ("closed_trades", "broker"),
-                           ("deposit_history", "broker")]:
-            try:
-                conn.execute(f"UPDATE {table} SET {col}=? WHERE {col}=? AND user_id=?",
+        # No partial merges. Never orphan opening prices, leverage or cost settings.
+        source = conn.execute("SELECT cost_method,hk_connect FROM account_settings WHERE broker=? AND user_id=?",
+                              (req.source, user_id)).fetchone()
+        target = conn.execute("SELECT cost_method,hk_connect FROM account_settings WHERE broker=? AND user_id=?",
+                              (req.target, user_id)).fetchone()
+        if source and target and tuple(source) != tuple(target):
+            raise HTTPException(409, "Accounts have incompatible cost or settlement methods")
+        try:
+            for table in ("positions", "closed_trades", "deposit_history", "ytd_baseline_prices", "margin_balances"):
+                conn.execute(f"UPDATE {table} SET broker=? WHERE broker=? AND user_id=?",
                              (req.target, req.source, user_id))
-            except Exception:
-                pass
+            if not target:
+                conn.execute("UPDATE account_settings SET broker=? WHERE broker=? AND user_id=?",
+                             (req.target, req.source, user_id))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "Conflicting positions, opening prices or loans. No changes made.") from exc
 
         # Cash balances: merge by summing if target already has same currency entry
         try:
@@ -382,8 +495,8 @@ def merge_accounts(req: MergeAccountRequest, user_id: str = Depends(get_current_
             # Delete any remaining source cash rows
             conn.execute("DELETE FROM cash_balances WHERE account=? AND user_id=?",
                          (req.source, user_id))
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            raise HTTPException(409, "Cannot merge cash balances") from exc
 
         # Delete source account_settings
         conn.execute("DELETE FROM account_settings WHERE broker=? AND user_id=?",
@@ -423,6 +536,14 @@ def list_deposit_history(broker: str, user_id: str = Depends(get_current_user)):
 @router.post("/deposit-history")
 def add_deposit_record_api(data: DepositRecordIn, user_id: str = Depends(get_current_user)):
     """Add a deposit record and auto-recalculate totals."""
+    try:
+        if not data.amount_cny or (data.amount is not None and data.amount * data.amount_cny <= 0):
+            raise HTTPException(422, "Invalid flow amount")
+        day = date.fromisoformat(data.deposit_date)
+        if day.isoformat() != data.deposit_date or day > book_day():
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "请输入有效的资金日期，不能晚于当前记账日（北京时间 06:00 换日）")
     _require_db()
     from backend.services.portfolio_db import init_db, add_deposit_record, get_conn
     init_db()
@@ -524,8 +645,13 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
 
     # Load positions
     positions = _query(path, "SELECT * FROM positions WHERE status='open' AND user_id=? ORDER BY market, broker, name", (user_id,))
+    has_records = bool(positions)
     if not positions:
-        return {"holdings": [], "fx": {"CNY": 1.0}, "summary": {}}
+        has_records = any(_query(path, f"SELECT 1 FROM {table} WHERE user_id=? AND {condition} LIMIT 1", (user_id,))
+            for table, condition in (("cash_balances", "balance!=0"), ("margin_balances", "amount!=0"),
+                                     ("closed_trades", "1"), ("daily_snapshots", "1"), ("deposit_history", "1")))
+    if not has_records:
+        return {"holdings": [], "cash": [], "fx": _get_fx(db_path=path), "summary": {"has_records": False}}
 
     # Per-broker cost convention. 'average' brokers (e.g. Interactive Brokers)
     # keep the true weighted-average cost on a partial sell — realized P&L is
@@ -556,42 +682,13 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
     # Prefetch all prices in parallel
     refresh_all_prices(db_path=path)
 
-    # Load YTD baselines — auto-create for new positions missing a baseline
-    import datetime
-    current_year = datetime.date.today().year
-    with get_conn() as conn:
+    # Read-only: an intraday quote, a stale price or cost must never
+    # become an immutable Jan 1 baseline just because the page was opened.
+    today = book_day()
+    current_year = today.year
+    with get_conn(path) as conn:
         ytd_baselines = get_ytd_baselines(conn, current_year, user_id=user_id)
-
-        # Backfill baselines for positions added after the yearly snapshot
-        missing_baseline = [
-            p for p in positions
-            if (p['ticker'], p['broker']) not in ytd_baselines
-        ]
-        if missing_baseline:
-            from backend.services.portfolio_db import record_ytd_baselines
-            # Two distinct cases share this backfill:
-            # - year rollover (no baselines for the year at all): baseline =
-            #   latest close (≈ year-end close), same rule as the snapshot
-            #   job. Using cost here would silently turn the whole year's
-            #   attribution into "since cost" — and INSERT OR IGNORE means
-            #   whoever writes first wins permanently.
-            # - a position opened mid-year: YTD starts from its cost.
-            year_rollover = not ytd_baselines
-            ticker_data = {}
-            for p in missing_baseline:
-                if year_rollover:
-                    px, _ = fetch_price(p['ticker'])
-                    base = px if px is not None else p['cost_price']
-                else:
-                    base = p['cost_price']
-                ticker_data[(p['ticker'], p['broker'])] = (
-                    base, p['currency'], p['quantity'], p['cost_price']
-                )
-            today_str = datetime.date.today().isoformat()
-            record_ytd_baselines(conn, current_year, ticker_data, today_str, user_id=user_id)
-            conn.commit()
-            # Reload after backfill
-            ytd_baselines = get_ytd_baselines(conn, current_year, user_id=user_id)
+    missing = 0
 
     # Enrich each position
     holdings = []
@@ -649,8 +746,8 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
         # Daily P&L
         # For positions created today, use cost as base instead of previous close
         import datetime as _dt
-        _today_str = _dt.date.today().isoformat()
-        _created_today = pos.get('created_at', '')[:10] == _today_str
+        _today_str = today.isoformat()
+        _created_today = (pos.get('created_at') or '')[:10] == _today_str
 
         # Non-trading day handling is done at the data source level:
         # - Eastmoney: f86 timestamp check → prev_close = price when data is stale
@@ -700,9 +797,13 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
         if ytd_baselines:
             bd = (ytd_baselines.get((ticker, pos['broker']))
                   or ytd_baselines.get((ticker, '')))  # legacy broker-less row
-        ytd_pnl = held_ytd(price, cost, qty, bd, uses_avg_cost)
+        ytd_pnl = None if price_stale else held_ytd(price, cost, qty, bd, uses_avg_cost)
+        if ytd_pnl is None:
+            missing += 1
         if ytd_pnl is not None:
-            ytd_pnl_pct = (ytd_pnl / cost_total * 100) if cost_total != 0 else 0
+            # Mark-to-market base for retained shares, not historical cost.
+            start_value = mv - ytd_pnl
+            ytd_pnl_pct = ytd_pnl / start_value * 100 if start_value > 0 else None
             ytd_pnl_cny = ytd_pnl * rate
         # else: no baseline — ytd_pnl stays None (KPI YTD uses snapshot-based calculation)
 
@@ -786,7 +887,7 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
         with get_conn() as conn:
             for broker, currency in sorted(missing_pairs):
                 conn.execute("""
-                    INSERT INTO cash_balances (account, currency, balance, updated_at, user_id)
+                    INSERT OR IGNORE INTO cash_balances (account, currency, balance, updated_at, user_id)
                     VALUES (?, ?, 0, datetime('now','localtime'), ?)
                 """, (broker, currency, user_id))
             conn.commit()
@@ -821,9 +922,10 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
     # (legacy records, e.g. Excel-imported partials).
     import datetime as _dt
     from collections import defaultdict
-    ytd_start = f"{_dt.date.today().year}-01-01"
+    ytd_start = f"{current_year}-01-01"
     open_pairs = {(p['ticker'], p['broker']) for p in positions}
     ytd_realized_by_market: dict[str, float] = {}
+    ytd_realized_by_ticker = defaultdict(float)
     ytd_realized_total = 0.0
 
     def _baseline_for(tk: str, brk: str):
@@ -838,7 +940,7 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
             "COALESCE(realized_pnl, 0) AS rpn, "
             "COALESCE(realized_pnl_cny, 0) AS rpl, "
             "ytd_pnl_cny_locked AS locked "
-            "FROM closed_trades WHERE close_date >= ? AND user_id=?", (ytd_start, user_id)):
+            "FROM closed_trades WHERE close_date BETWEEN ? AND ? AND user_id=?", (ytd_start, today.isoformat(), user_id)):
         ticker = row['ticker']
         mkt = row['market'] or 'Other'
         if ticker and (ticker, row['broker']) not in open_pairs:
@@ -867,6 +969,7 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
                 else:
                     contribution = row['rpl']
             ytd_realized_by_market[mkt] = ytd_realized_by_market.get(mkt, 0) + contribution
+            ytd_realized_by_ticker[ticker or mkt] += contribution
             ytd_realized_total += contribution
 
     # Fully-closed (ticker, broker) groups. When every trade carries a locked
@@ -886,6 +989,7 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
                 contribution = (g['realized_native'] - baseline_unrealized) * rate
             else:
                 contribution = g['realized_native'] * rate
+        ytd_realized_by_ticker[ticker] += contribution
         ytd_realized_by_market[g['market']] = ytd_realized_by_market.get(g['market'], 0) + contribution
         ytd_realized_total += contribution
 
@@ -898,9 +1002,9 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
     unit_nav = None
     unit_nav_date = None
     unit_nav_est = None
-    with get_conn() as conn:
+    with get_conn(path) as conn:
         _r = conn.execute(
-            "SELECT unit_nav, units, date FROM daily_snapshots "
+            "SELECT unit_nav, units, date, priced_on FROM daily_snapshots "
             "WHERE user_id=? AND unit_nav IS NOT NULL AND units > 0 "
             "ORDER BY date DESC LIMIT 1",
             (user_id,)).fetchone()
@@ -910,7 +1014,7 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
             # Flows still pending unitization (recorded after the snapshot,
             # or backdated) are already out of live NAV but not yet out of
             # units — add them back or a withdrawal reads as a loss
-            _flows = sum(a for _i, a in pending_flows(conn, user_id))
+            _flows = sum(a for _i, a in pending_flows(conn, user_id, upto_date=today.isoformat()))
             unit_nav_est = (net_assets - _flows) / _units
 
     # YTD money-weighted return (Modified Dietz): P&L over time-weighted
@@ -919,30 +1023,29 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
     # flow weighted by its remaining fraction of the period.
     ytd_mwr = None
     ytd_mwr_start = None
-    with get_conn() as conn:
+    with get_conn(path) as conn:
         import datetime as _dt
-        _jan1 = f"{_dt.date.today().year}-01-01"
-        # Start at the first UNITIZED snapshot of the year: from T0 onward
-        # every external flow (incl. living-expense withdrawals) is recorded
-        # in deposit_history, so Dietz is clean. Earlier history has
-        # unrecorded consumption outflows that would read as losses.
+        start = opening_day(current_year).isoformat()
         _r0 = conn.execute(
-            "SELECT date, net_assets, created_at FROM daily_snapshots "
-            "WHERE user_id=? AND date>=? AND net_assets IS NOT NULL "
-            "AND units IS NOT NULL AND units > 0 ORDER BY date ASC LIMIT 1",
-            (user_id, _jan1)).fetchone()
-        if _r0 and _r0[1]:
-            _d0 = _dt.date.fromisoformat(_r0[0])
+            "SELECT date, net_assets, COALESCE(priced_on,date(date,'-1 day')) AS pricing "
+            "FROM daily_snapshots WHERE user_id=? AND net_assets IS NOT NULL AND units>0 "
+            "AND COALESCE(priced_on,date(date,'-1 day')) BETWEEN ? AND ? ORDER BY date LIMIT 1",
+            (user_id, start, today.isoformat())).fetchone()
+        prior = conn.execute("SELECT 1 FROM daily_snapshots WHERE user_id=? AND date<=? AND units>0 LIMIT 1",
+                             (user_id, start)).fetchone()
+        gap = bool(prior and (not _r0 or _r0[2] != start))
+        net_pnl = None
+        if _r0 and _r0[1] and not gap:
+            _d0 = _dt.date.fromisoformat(_r0[2])
             _nav0 = _r0[1]
-            _today = _dt.date.today()
+            _today = today
             _total = max((_today - _d0).days, 1)
-            # Flows after the start snapshot — including same-day ones
-            # entered after it was taken (its NAV predates them)
+            # A late/backdated flow belongs to the first roll that actually
+            # included it. Capture dates, not local timestamp strings, decide.
             _flows = conn.execute(
-                "SELECT deposit_date, amount_cny FROM deposit_history "
-                "WHERE user_id=? AND deposit_date IS NOT NULL AND deposit_date != '' "
-                "AND (deposit_date > ? OR (deposit_date = ? AND created_at > ?))",
-                (user_id, _r0[0], _r0[0], _r0[2])).fetchall()
+                "SELECT deposit_date, amount_cny FROM deposit_history WHERE user_id=? "
+                "AND deposit_date!='' AND deposit_date<=? AND (unitized_on IS NULL OR unitized_on>?)",
+                (user_id, today.isoformat(), _r0[0])).fetchall()
             _fsum = sum(f[1] for f in _flows)
             _wsum = 0.0
             for _fd, _amt in _flows:
@@ -951,12 +1054,22 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
                 except ValueError:
                     _w = 0.5
                 _wsum += _amt * _w
+            net_pnl = net_assets - _nav0 - _fsum
             _denom = _nav0 + _wsum
             if _denom > 0:
                 ytd_mwr = (net_assets - _nav0 - _fsum) / _denom * 100
-                ytd_mwr_start = _r0[0]
+                ytd_mwr_start = _r0[2]
 
+    if any(h["price_stale"] for h in holdings):
+        # Do not describe a cost-price substitute as a live portfolio return.
+        net_pnl = ytd_mwr = unit_nav_est = None
     summary = {
+        "report_year": current_year, "has_records": True,
+        "year_open_date": start if _r0 and _r0[2] == start else None,
+        "year_gap": gap,
+        "ytd_missing": missing,
+        "ytd_net_pnl": round(net_pnl, 2) if net_pnl is not None else None,
+        "unit_nav_priced_on": priced_on(_r[2], _r[3]) if _r else None,
         "unit_nav": round(unit_nav, 4) if unit_nav else None,
         "unit_nav_date": unit_nav_date,
         "unit_nav_est": round(unit_nav_est, 4) if unit_nav_est else None,
@@ -973,20 +1086,24 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
         "total_cost_cny": round(total_cost_cny, 2),
         "total_pnl_pct": round(total_pnl_cny / total_cost_cny * 100, 2) if total_cost_cny != 0 else 0,
         "daily_pnl_cny": round(total_daily_pnl_cny, 2),
-        "ytd_pnl_cny": round(total_ytd_pnl_cny, 2),
+        "ytd_pnl_cny": None if missing else round(total_ytd_pnl_cny, 2),
     }
 
     return {
         "holdings": holdings, "fx": fx, "cash": cash_rows, "summary": summary,
+        "ytd_realized_by_ticker": {k: round(v, 2) for k, v in ytd_realized_by_ticker.items()},
         "ytd_realized_by_market": {k: round(v, 2) for k, v in ytd_realized_by_market.items()},
     }
 
 
 @router.get("/snapshots")
-def list_snapshots(limit: int = Query(90, ge=1, le=365), user_id: str = Depends(get_current_user)):
+def list_snapshots(limit: int = Query(90, ge=1, le=3660), user_id: str = Depends(get_current_user)):
     """Get daily snapshots (most recent first)."""
     path = _require_db()
-    return _query(path, "SELECT * FROM daily_snapshots WHERE user_id=? ORDER BY date DESC LIMIT ?", (user_id, limit))
+    rows = _query(path, "SELECT * FROM daily_snapshots WHERE user_id=? ORDER BY date DESC LIMIT ?", (user_id, limit))
+    for row in rows:
+        row["priced_on"] = priced_on(row["date"], row.get("priced_on"))
+    return rows
 
 
 @router.get("/nav-history")
@@ -1239,11 +1356,11 @@ def get_fx_impact(user_id: str = Depends(get_current_user)):
     import bisect
     import json as _j
     from backend.services.portfolio_db import get_conn
-    jan1 = f"{_dt.date.today().year}-01-01"
+    jan1 = opening_day(book_day().year).isoformat()
     with get_conn() as conn:
         snaps = conn.execute(
-            "SELECT date, net_assets, capital, unit_nav, market_data, cash_json "
-            "FROM daily_snapshots WHERE user_id=? AND date>=? "
+            "SELECT COALESCE(priced_on,date(date,'-1 day')), net_assets, capital, unit_nav, market_data, cash_json "
+            "FROM daily_snapshots WHERE user_id=? AND COALESCE(priced_on,date(date,'-1 day'))>=? "
             "AND net_assets IS NOT NULL ORDER BY date ASC",
             (user_id, jan1)).fetchall()
     series = []
@@ -1896,7 +2013,7 @@ def export_excel(user_id: str = Depends(get_current_user)):
     wb.save(buf)
     buf.seek(0)
 
-    today = __import__("datetime").date.today().isoformat()
+    today = book_day().isoformat()
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

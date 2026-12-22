@@ -1,12 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { useI18n } from "@/lib/i18n";
 
+function subscribeYear(notify: () => void) {
+  const timer = window.setInterval(notify, 60000);
+  return () => window.clearInterval(timer);
+}
+
 export default function Footer() {
   const { t, locale } = useI18n();
+  const year = useSyncExternalStore(subscribeYear,
+    () => new Date(Date.now() + 8 * 3600000).getUTCFullYear(), () => 0);
   const home = usePathname() === "/";
   const [showQR, setShowQR] = useState(false);
   const disclaimer = (
@@ -39,7 +46,7 @@ export default function Footer() {
 
           {/* Copyright + Contact */}
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
-            <span>{t.copyright(new Date().getFullYear())}</span>
+            <span>{year ? t.copyright(year) : "© ValueScope"}</span>
             <div className="flex items-center gap-3">
               <a
                 href="https://jianshan.co"
