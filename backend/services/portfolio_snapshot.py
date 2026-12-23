@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import sys
 from datetime import datetime, timedelta
@@ -451,59 +450,17 @@ def _capture(now_cn, dry_run=False, user_id="local", force=False, *, replay=None
     }
 
 
-def backup_db(keep_daily=7):
-    """Backup portfolio.db using SQLite backup API (safe, no corruption risk).
-
-    Backup directory: BACKUP_DIR env var, or <project>/data/backups/
-    Retention: keep last `keep_daily` daily + all 1st-of-month backups.
-    """
-    _env_dir = os.environ.get("BACKUP_DIR", "").strip()
-    if _env_dir:
-        backup_dir = Path(_env_dir).expanduser()
-    else:
-        backup_dir = Path(DB_PATH).parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-
-    # All portfolio DBs, not just the active one (Joint lives in its own file)
+def backup_db(keep_daily=7, *, paths=None):
+    """Publish dated and latest backups independently of the snapshot transaction."""
+    from backend.services.portfolio_backup import backup_books
     from backend.services.portfolio_db import PORTFOLIOS
-    sources = [Path(p) for _, p in PORTFOLIOS] or [Path(DB_PATH)]
 
-    today = datetime.now().strftime("%Y-%m-%d")
-    for src in sources:
-        if not src.exists():
-            print(f"  WARN: DB not found at {src}, skipping backup")
-            continue
-        prefix = src.stem  # portfolio / portfolio_child
-        dst = backup_dir / f"{prefix}_{today}.db"
-
-        src_conn = sqlite3.connect(str(src))
-        dst_conn = sqlite3.connect(str(dst))
-        try:
-            src_conn.backup(dst_conn)
-            dst_conn.close()
-            src_conn.close()
-            size_mb = dst.stat().st_size / (1024 * 1024)
-            print(f"✓ Backup saved: {dst}  ({size_mb:.1f} MB)")
-        except Exception as e:
-            dst_conn.close()
-            src_conn.close()
-            print(f"  WARN: backup failed for {prefix}: {e}")
-            continue
-
-        shutil.copy2(str(dst), str(backup_dir / f"{prefix}_latest.db"))
-
-        # Retention: prune old dailies for this prefix, keep 1st-of-month
-        for f in sorted(backup_dir.glob(f"{prefix}_????-??-??.db")):
-            date_str = f.stem.replace(f"{prefix}_", "")
-            try:
-                dt = datetime.strptime(date_str, "%Y-%m-%d")
-            except ValueError:
-                continue
-            if dt.day == 1:
-                continue
-            if (datetime.now() - dt).days > keep_daily:
-                f.unlink()
-                print(f"  Pruned old backup: {f.name}")
+    configured = os.environ.get("BACKUP_DIR", "").strip()
+    folder = Path(configured).expanduser() if configured else Path(DB_PATH).parent / "backups"
+    if paths is None:
+        paths = [p for _, p in PORTFOLIOS] or [DB_PATH]
+    sources = list(dict.fromkeys(Path(p) for p in paths))
+    return backup_books(sources, folder, _now_cn().date(), keep_daily)
 
 
 def run_morning(paths, *, sleep=None):
@@ -553,6 +510,16 @@ def run_morning(paths, *, sleep=None):
     return not pending
 
 
+def run_scheduled(paths):
+    """Preserve the exit signal for either an incomplete close or a failed backup."""
+    paths = tuple(paths)
+    captured = run_morning(paths)
+    if captured is None:
+        return 0
+    backed_up = backup_db(paths=paths)
+    return 0 if captured and backed_up else 1
+
+
 if __name__ == "__main__":
     dry = "--dry-run" in sys.argv
     from backend.services.portfolio_db import PORTFOLIOS, bind_portfolio
@@ -562,8 +529,4 @@ if __name__ == "__main__":
             with bind_portfolio(path):
                 take_snapshot(dry_run=True)
     else:
-        ok = run_morning(paths)
-        if ok is not None:
-            backup_db()
-        if ok is False:
-            sys.exit(1)
+        sys.exit(run_scheduled(paths))
