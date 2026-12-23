@@ -1601,15 +1601,21 @@ export interface PortfolioRatingChange {
 }
 
 export async function getPortfolioNews(apikey = ""): Promise<PortfolioNewsItem[]> {
-  return fetchAPI<PortfolioNewsItem[]>(`/api/portfolio/news?apikey=${apikey}`);
+  return fetchAPI<PortfolioNewsItem[]>("/api/portfolio/news", {
+    headers: apikey ? { "X-FMP-Key": apikey } : {},
+  });
 }
 
 export async function getPortfolioEarnings(apikey = ""): Promise<PortfolioEarningsEvent[]> {
-  return fetchAPI<PortfolioEarningsEvent[]>(`/api/portfolio/earnings-calendar?apikey=${apikey}`);
+  return fetchAPI<PortfolioEarningsEvent[]>("/api/portfolio/earnings-calendar", {
+    headers: apikey ? { "X-FMP-Key": apikey } : {},
+  });
 }
 
 export async function getPortfolioRatings(apikey = ""): Promise<PortfolioRatingChange[]> {
-  return fetchAPI<PortfolioRatingChange[]>(`/api/portfolio/rating-changes?apikey=${apikey}`);
+  return fetchAPI<PortfolioRatingChange[]>("/api/portfolio/rating-changes", {
+    headers: apikey ? { "X-FMP-Key": apikey } : {},
+  });
 }
 
 // ── Admin API ──

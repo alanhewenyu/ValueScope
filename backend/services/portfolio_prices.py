@@ -556,14 +556,16 @@ def _fetch_xueqiu_us_batch(tickers: list[str], regular_only: bool = False,
         try:
             items = _fetch_xueqiu_raw(','.join(chunk))
         except Exception as e:
-            logger.warning("xueqiu batch failed for %d tickers: %s", len(chunk), e)
+            logger.warning("xueqiu batch failed for %d tickers (%s)", len(chunk), type(e).__name__)
             continue
 
+        if not isinstance(items, list):
+            continue
         for item in items:
             try:
                 q = item.get('quote') or {}
                 ticker = by_symbol.get((q.get('symbol') or '').upper())
-                if not ticker:
+                if not ticker or q.get('currency') not in (None, 'USD'):
                     continue
                 if regular_only:
                     price = q.get('current')
@@ -584,17 +586,132 @@ def _fetch_xueqiu_us_batch(tickers: list[str], regular_only: bool = False,
                         dates[ticker] = _us_day(at).isoformat()
                 _us_session_tag[ticker] = session
                 out[ticker] = (price, 'USD', prev_close)
-            except (TypeError, ValueError, KeyError) as e:
-                logger.warning("xueqiu row parse failed: %s", e)
+            except (AttributeError, TypeError, ValueError, KeyError, OverflowError, OSError) as e:
+                logger.warning("xueqiu row parse failed (%s)", type(e).__name__)
 
     return out
 
 
 def get_price_session(ticker: str) -> str | None:
-    """Which US session the cached price came from: regular/extended/night."""
+    """US trading session, or 'close' for a valuation without a live print."""
+    if get_price_source(ticker) == 'sina_night':
+        return 'night' if get_previous_close(ticker) is not None else None
+    if get_price_source(ticker) == 'tencent_us_close':
+        return 'close'
     if get_price_source(ticker) != 'xueqiu' or get_previous_close(ticker) is None:
         return None
     return _us_session_tag.get(ticker)
+
+
+def _fetch_sina_raw(symbols: str) -> str:
+    import requests
+    response = requests.get('https://hq.sinajs.cn/list=' + symbols,
+                            headers={'Referer': 'https://finance.sina.com.cn/'}, timeout=5)
+    response.raise_for_status()
+    return response.content.decode('gb18030', errors='replace')
+
+
+def _sina_time(label, day, ny):
+    # The feed uses English month names without a year. Resolve against
+    # the expected NY date, including Sunday evening and the January roll.
+    clock, zone = label.rsplit(' ', 1)
+    at = datetime.datetime.strptime(f'{day.year} {clock}', '%Y %b %d %I:%M%p').replace(tzinfo=ny)
+    if at.date() != day or zone != at.tzname():
+        raise ValueError('Unexpected US quote day or timezone')
+    return at
+
+
+def _sina_night_quotes(tickers, now):
+    """Only accept same-session prints with a dated regular close."""
+    from .portfolio_calendar import close_day
+
+    day = _us_day(now)
+    if not tickers or 4 <= now.hour < 20 or close_day(day, 'US') != day:
+        return {}
+    target = close_day(day - datetime.timedelta(days=1), 'US')
+    by_symbol = {'gb_' + _xueqiu_us_symbol(t).lower().replace('.', '$'): t for t in tickers}
+    symbols = list(by_symbol)
+    result = {}
+    for i in range(0, len(symbols), _XQ_BATCH_SIZE):
+        batch = symbols[i:i + _XQ_BATCH_SIZE]
+        try:
+            rows = _fetch_sina_raw(','.join(batch)).splitlines()
+        except Exception as exc:
+            logger.warning("US overnight batch unavailable (%s)", type(exc).__name__)
+            continue
+        for row in rows:
+            key, _, body = row.partition('="')
+            key = key.removeprefix('var hq_str_')
+            if key not in batch:
+                continue
+            fields = body.removesuffix('";').split(',')
+            try:
+                # [1] is the regular close, [26] is one trading day older.
+                regular, price = float(fields[1]), float(fields[21])
+                stamp = datetime.datetime.fromtimestamp(int(fields[37]), now.tzinfo)
+                night = _sina_time(fields[24], stamp.date(), now.tzinfo)
+                close = _sina_time(fields[25], target, now.tzinfo)
+                if (not 16 <= close.hour < 17 or 4 <= night.hour < 20 or 4 <= stamp.hour < 20
+                        or not _us_reference(now, stamp, regular) or not _us_reference(now, night, regular)
+                        or not isfinite(price) or price <= 0 or abs(price / regular - 1) > _XQ_SANITY_BAND):
+                    continue
+                result[by_symbol[key]] = (price, 'USD', regular)
+            except (IndexError, ValueError, OverflowError, OSError):
+                continue
+    return result
+
+
+def _live_us_quotes(tickers, dates):
+    """Share the same live feed selection for single symbols and holdings."""
+    now = _ny_now()
+    primary = _fetch_xueqiu_us_batch(tickers, now=now, dates=dates)
+    out = {t: (quote, 'xueqiu') for t, quote in primary.items()}
+    missing = [t for t in tickers if t not in primary or primary[t][2] is None]
+    for t, quote in _sina_night_quotes(missing, now).items():
+        out[t] = (quote, 'sina_night')
+        dates[t] = _us_day(now).isoformat()
+    for t, quote in _overnight_closes([t for t in tickers if t not in out], dates).items():
+        out[t] = (quote, 'tencent_us_close')
+    return out
+
+
+def _overnight_closes(tickers, dates):
+    """Dated regular marks for display only when the overnight feed is down."""
+    from .portfolio_calendar import close_day
+
+    now = _ny_now()
+    if not tickers or 4 <= now.hour < 20:
+        return {}
+    target = close_day(_us_day(now) - datetime.timedelta(days=1), 'US')
+    by_symbol = {'us' + _xueqiu_us_symbol(t): t for t in tickers}
+    symbols = list(by_symbol)
+    result = {}
+    for i in range(0, len(symbols), _TX_BATCH_SIZE):
+        batch = symbols[i:i + _TX_BATCH_SIZE]
+        try:
+            lines = _fetch_tencent_raw(','.join(batch)).splitlines()
+        except Exception as exc:
+            logger.warning("US close batch unavailable (%s)", type(exc).__name__)
+            continue
+        for line in lines:
+            fields = line.split('~')
+            key = fields[0].partition('=')[0].strip().removeprefix('v_')
+            if key not in batch or len(fields) <= 35 or fields[35] != 'USD':
+                continue
+            if fields[2].rsplit('.', 1)[0] != key[2:]:
+                continue
+            try:
+                price = float(fields[3])
+                stamp = datetime.datetime.strptime(fields[30], '%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                continue
+            if not isfinite(price) or price <= 0 or stamp.date() != target or not 16 <= stamp.hour < 17:
+                continue
+            ticker = by_symbol[key]
+            dates[ticker] = target.isoformat()
+            # Yesterday's close cannot be paired with the day before it.
+            result[ticker] = (price, 'USD', None)
+    return result
 
 
 def prime_price_cache(tickers: list[str]) -> int:
@@ -632,20 +749,9 @@ def prime_price_cache(tickers: list[str]) -> int:
     # extended-hours prices here cannot leak into an EOD snapshot.
     us = [t for t in tickers if t not in seeded and _xueqiu_us_symbol(t)]
     if us:
-        try:
-            xq = _fetch_xueqiu_us_batch(us, dates=dates)
-        except Exception as e:
-            logger.warning("xueqiu prime failed: %s", e)
-            xq = {}
-        for ticker, (price, currency, prev_close) in xq.items():
-            # During Yahoo coverage, let fetch_price try an alternative to
-            # an undated or prior-session print. Do not fan out overnight.
-            if prev_close is None and 4 <= _ny_now().hour < 20:
-                _price_cache.pop(ticker, None)
-                continue
-            if price is not None:
-                _price_cache[ticker] = (price, currency, prev_close, now, 'xueqiu', dates.get(ticker), False)
-        seeded.update(xq)
+        for ticker, (quote, source) in _live_us_quotes(us, dates).items():
+            _price_cache[ticker] = (*quote, _time.time(), source, dates.get(ticker), False)
+            seeded[ticker] = quote
 
     return len(seeded)
 
@@ -1019,7 +1125,18 @@ def _fetch_yfinance(ticker, currency, regular_only=False):
         return (price, currency, prev_close)
 
 
-def fetch_price(ticker: str, regular_only: bool = False) -> tuple[float | None, str | None]:
+def _improve_us_quote(ticker, cached):
+    """Try for a current reference without dropping an existing valuation."""
+    price, currency, prev = _fetch_yfinance(ticker, 'USD')
+    if (currency == 'USD' and price and prev and isfinite(price) and price > 0
+            and isfinite(prev) and prev > 0 and _price_cache.get(ticker) is cached):
+        _price_cache[ticker] = (price, currency, prev, _time.time(), 'yfinance', None, False)
+        return price, currency
+    return cached[:2]
+
+
+def fetch_price(ticker: str, regular_only: bool = False, *,
+                us_batch_attempted: bool = False) -> tuple[float | None, str | None]:
     """Fetch latest price for a ticker via yfinance (or eastmoney for funds).
     Returns (price, currency) or (None, None).
     Also caches previous_close -- access via get_previous_close(ticker).
@@ -1074,11 +1191,10 @@ def fetch_price(ticker: str, regular_only: bool = False) -> tuple[float | None, 
             # the 20:00-04:00 overnight book — which is Beijing 08:00-16:00,
             # i.e. the whole local trading day, where the price would
             # otherwise sit frozen on the 20:00 print.
-            if us_sym and not regular_only:
-                got = _fetch_xueqiu_us_batch([ticker], dates=dates)
+            if us_sym and not regular_only and not us_batch_attempted:
+                got = _live_us_quotes([ticker], dates)
                 if ticker in got:
-                    result = got[ticker]
-                    source = 'xueqiu'
+                    result, source = got[ticker]
                     if result[2] is None and 4 <= _ny_now().hour < 20:
                         try:
                             alt = _fetch_yfinance(ticker, currency)
@@ -1138,7 +1254,8 @@ def fetch_price(ticker: str, regular_only: bool = False) -> tuple[float | None, 
         meta = _fund_nav_meta.get(ticker, {}) if _FUND_CODE_RE.match(ticker) else {}
         _price_cache[ticker] = (
             result[0], result[1], result[2], _time.time(), source,
-            dates.get(ticker) if source == 'xueqiu' else meta.get('nav_date'), bool(meta.get('stale', False)),
+            dates.get(ticker) if source in ('xueqiu', 'sina_night', 'tencent_us_close') else meta.get('nav_date'),
+            bool(meta.get('stale', False)),
         )
     return result[0], result[1]
 
@@ -1343,13 +1460,22 @@ def refresh_all_prices(db_path: str | None = None, timeout: float = 25.0, *, tic
     if not tickers:
         return results
 
-    # One batched call covers every mainland/HK name up front; the fan-out
-    # below then serves those from cache and only hits the network for US,
-    # JP and fund codes.
-    prime_price_cache([t for t in tickers if t not in _price_cache or
-                       _time.time() - _price_cache[t][3] >= _PRICE_TTL])
-
-    futures = {_pool.submit(fetch_price, t): t for t in tickers}
+    pending = [t for t in tickers if t not in _price_cache or
+               _time.time() - _price_cache[t][3] >= _PRICE_TTL]
+    prime_price_cache(pending)
+    attempted = set(pending)
+    # A blocked worker must not hide an already-priced position. Also avoid
+    # repeating the failed US batch once per stock before trying Yahoo.
+    futures = {}
+    for t in tickers:
+        cached = _price_cache.get(t)
+        if cached and _time.time() - cached[3] < _PRICE_TTL:
+            results[t] = cached[:2]
+            if (t in attempted and cached[2] is None and get_price_source(t) == 'xueqiu'
+                    and 4 <= _ny_now().hour < 20):
+                futures[_pool.submit(_improve_us_quote, t, cached)] = t
+            continue
+        futures[_pool.submit(fetch_price, t, us_batch_attempted=t in attempted)] = t
     try:
         for f in as_completed(futures, timeout=timeout):
             t = futures[f]

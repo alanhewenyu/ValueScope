@@ -10,21 +10,19 @@ from __future__ import annotations
 
 import csv
 from datetime import date
-from backend.services import portfolio_daily, portfolio_db as ledger, portfolio_marks
-from backend.services.portfolio_fx import MissingFX, required_rate, valid_rate, BOUNDS
-from backend.services.portfolio_calendar import book_day, opening_day, priced_on
+from backend.services import portfolio_benchmarks, portfolio_events, portfolio_daily, portfolio_db as ledger, portfolio_marks
+from backend.services.portfolio_fx import MissingFX, required_rate, valid_rate
+from backend.services.portfolio_calendar import book_day, priced_on
 import io
 import logging
 import os
 import sqlite3
 import secrets
-import threading
-from typing import Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import Request as APIRequest, APIRouter, HTTPException, Query, UploadFile, File, Depends
+from fastapi import Request as APIRequest, APIRouter, BackgroundTasks, Header, HTTPException, Query, UploadFile, File, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, FiniteFloat
-from typing import Literal
 
 from backend.routers.auth import get_current_user
 
@@ -75,13 +73,9 @@ router = APIRouter(dependencies=[Depends(_portfolio_access), Depends(_bind_book)
 
 # ── Helpers ──────────────────────────────────────────────
 
-def _get_db_path() -> str:
-    return ledger.current_path()
-
-
 def _require_db() -> str:
     """Return DB_PATH, auto-creating if missing."""
-    path = _get_db_path()
+    path = ledger.current_path()
     if not os.path.exists(path):
         if ledger.PORTFOLIOS:
             raise HTTPException(409, "账本文件缺失")
@@ -184,7 +178,7 @@ def portfolio_status(user_id: Optional[str] = Depends(get_current_user)):
     flow (account setup, import templates) is shown instead of a
     technical 'not configured' error.
     """
-    path = _get_db_path()
+    path = ledger.current_path()
     if not ledger.PORTFOLIOS and not os.path.exists(path) and user_id and user_id != "local":
         os.makedirs(os.path.dirname(path), exist_ok=True)
         from backend.services.portfolio_db import init_db
@@ -198,7 +192,7 @@ def portfolio_status(user_id: Optional[str] = Depends(get_current_user)):
 def list_portfolios():
     """Return available portfolios and which is currently active."""
     from backend.services.portfolio_db import PORTFOLIOS
-    active = _book_key(_get_db_path())
+    active = _book_key(ledger.current_path())
     items = [{"name": name, "key": _book_key(path), "active": _book_key(path) == active}
              for name, path in PORTFOLIOS]
     if not items:
@@ -696,7 +690,7 @@ def get_price(ticker: str):
 
 
 @router.get("/holdings")
-def get_enriched_holdings(user_id: str = Depends(get_current_user)):
+def get_enriched_holdings(user_id: str = Depends(get_current_user), background_tasks: BackgroundTasks = None):
     """Get positions enriched with live prices, P&L, daily/YTD returns.
 
     This is the main data endpoint for the portfolio dashboard — combines
@@ -720,16 +714,13 @@ def get_enriched_holdings(user_id: str = Depends(get_current_user)):
     if not has_records:
         return {"holdings": [], "cash": [], "fx": _get_fx(db_path=path), "summary": {"has_records": False}}
 
-    # Load industry cache — backfill any tickers missing from cache
-    industry_rows = _query(path, "SELECT ticker, sector, industry FROM industry_cache")
-    industry_map = {r['ticker']: {'sector': r['sector'] or '', 'industry': r['industry'] or ''} for r in industry_rows}
+    from backend.services.portfolio_fmp import fetch_all_industries
     all_tickers = list(dict.fromkeys(p["ticker"] for p in positions))
-    missing_tickers = [t for t in all_tickers if t not in industry_map or (not industry_map[t].get('sector') and not industry_map[t].get('industry'))]
-    if missing_tickers:
-        from backend.services.portfolio_fmp import fetch_all_industries
-        fetched = fetch_all_industries(missing_tickers, db_path=path)
-        for t, (sector, industry) in fetched.items():
-            industry_map[t] = {'sector': sector or '', 'industry': industry or ''}
+    industry_map = {
+        ticker: {"sector": sector or "", "industry": industry or ""}
+        for ticker, (sector, industry) in fetch_all_industries(
+            all_tickers, db_path=path, background=background_tasks).items()
+    }
 
     # Load DCF valuations from ValueScope DB
     dcf_map = get_dcf_valuations()
@@ -769,400 +760,16 @@ def get_nav_history(user_id: str = Depends(get_current_user)):
     return _query(path, "SELECT * FROM nav_history WHERE user_id=? ORDER BY date", (user_id,))
 
 
-# One Yahoo fetch at a time, across every concurrent /benchmarks caller.
-# A single page load fires several of these (hero + performance chart, plus
-# the hero effect re-firing as unit-NAV data arrives), each downloading four
-# indices and their FX series. Run in parallel that is a dozen simultaneous
-# Yahoo requests, which get throttled into empty frames — and the lastgood
-# backfill below then serves a stale copy without a word, so the chart can
-# freeze on an old date for days (observed 2026-08-29 → 09-03: NDX stuck at
-# 08-28). Queued callers re-check the cache after acquiring and normally
-# return the fetch that just completed instead of starting their own.
-_BENCH_FETCH_LOCK = threading.Lock()
-
-# How stale a backfilled benchmark series may be before it is dropped instead
-# of drawn. Long enough to ride out a bad weekend, short enough that a frozen
-# feed shows up as a missing line rather than a silently wrong comparison.
-_LASTGOOD_MAX_AGE_DAYS = 5
-
-
-def _tencent_csi_closes(start, end):
-    """CSI 300 daily closes. Tencent can return bars before the requested start."""
-    import math
-    import pandas as pd
-    import requests
-
-    first, stop = pd.Timestamp(start), pd.Timestamp(end)
-    closes = {}
-    for year in range(first.year, stop.year + 1):
-        lo = max(first, pd.Timestamp(year=year, month=1, day=1))
-        hi = min(stop - pd.Timedelta(days=1), pd.Timestamp(year=year, month=12, day=31))
-        if lo > hi:
-            continue
-        response = requests.get(
-            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
-            params={"param": f"sh000300,day,{lo.date()},{hi.date()},640,qfq"},
-            timeout=(3, 7),
-        )
-        response.raise_for_status()
-        history = response.json()["data"]["sh000300"]["day"]
-        for row in history:
-            date = row[0]
-            if lo.date().isoformat() <= date <= hi.date().isoformat():
-                close = float(row[2])  # date, open, close, high, low
-                if math.isfinite(close) and close > 0:
-                    closes[pd.Timestamp(date)] = close
-    return pd.Series(closes, dtype=float).sort_index()
-
-
-def _csi_covers_start(rows, start):
-    # A single recent quote sometimes arrives for a multi-month request.
-    return (len(rows) >= 2 and rows[0]["date"] <= start < rows[-1]["date"])
-
-
 @router.get("/benchmarks")
 def get_benchmarks(start: str = "2024-01-01"):
-    """Benchmark series in CNY terms: {name: [{date, close}, ...]}.
-
-    Correctness measures (each one fixed an observed distortion):
-    - closes selected by explicit (Close, ticker) label — concurrent
-      yfinance downloads can return another symbol's data (see _FX_SANE)
-    - S&P 500 / Hang Seng converted to CNY — the portfolio TWR is
-      CNY-denominated; a USD-terms index hides the FX component (~1.7pp
-      YTD 2026) and overstates the alternative
-    - CSI 300 requires a usable starting level and later history; try
-      399300.SZ and then the 510300 ETF when the primary feed falls short
-      (rebased returns are what the chart uses, so the proxy is fine)
-    - the fetch window starts 10 days before `start` so the frontend can
-      rebase at the last close on/before the portfolio's first snapshot
-      (snapshots exist on Saturdays; indices don't)
-    - cached 1h — this endpoint used to re-download three series per view
-    """
-    try:
-        import yfinance as yf
-        import pandas as pd
-    except ImportError:
-        return {}
-    import bisect
-    import datetime as _dt
-    from backend import persistent_cache as pc
-
-    cache_key = f"benchmarks_cny:{start}"
-
-    def usable_cached():
-        cached = pc.get(cache_key)
-        if cached is not None and "CSI 300" in cached and not _csi_covers_start(cached["CSI 300"], start):
-            return None
-        return cached
-
-    cached = usable_cached()
-    if cached is not None:
-        return cached
-
-    with _BENCH_FETCH_LOCK:
-        cached = usable_cached()
-        if cached is not None:
-            return cached
-        return _fetch_benchmarks(start, cache_key, yf, pd, bisect, _dt, pc)
-
-
-def _fetch_benchmarks(start, cache_key, yf, pd, bisect, _dt, pc):
-    """The uncached body of /benchmarks. Called under _BENCH_FETCH_LOCK."""
-    import time as _time
-
-    fetch_start = (_dt.date.fromisoformat(start) - _dt.timedelta(days=10)).isoformat()
-    end = (pd.Timestamp.now() + pd.DateOffset(days=1)).strftime("%Y-%m-%d")
-
-    def dl(ticker: str):
-        hist = yf.download(ticker, start=fetch_start, end=end,
-                           progress=False, auto_adjust=True)
-        if hist is None or hist.empty:
-            return None
-        close = (hist[("Close", ticker)] if isinstance(hist.columns, pd.MultiIndex)
-                 else hist["Close"]).dropna()
-        return close if not close.empty else None
-
-    expected = (("CSI 300", "000300.SS", "CNY"),
-                ("S&P 500", "^GSPC", "USD"),
-                ("Nasdaq 100", "^NDX", "USD"),
-                ("Hang Seng", "^HSI", "HKD"))
-    series: dict[str, tuple] = {}  # name -> (close_series, ccy)
-    for name, ticker, ccy in expected:
-        for _attempt in range(3):  # Yahoo flakes transiently, and throttles
-            if _attempt:
-                _time.sleep(0.5 * _attempt)  # back off — an immediate retry
-                # runs straight back into the same rate limit
-            try:
-                s = dl(ticker)
-                if s is not None:
-                    series[name] = (s, ccy)
-                    break
-                logger.warning("benchmark %s (%s): empty frame from Yahoo "
-                               "(attempt %d)", name, ticker, _attempt + 1)
-            except Exception as e:
-                logger.warning("benchmark %s (%s) fetch failed (attempt %d): %s: %s",
-                               name, ticker, _attempt + 1, type(e).__name__, e)
-
-    # ETF proxy fallback for the US indices (same idea as 510300 for CSI300:
-    # the chart uses rebased returns, so a tracking ETF is fine)
-    for name, proxy in (("Nasdaq 100", "QQQ"), ("S&P 500", "SPY")):
-        if name not in series:
-            try:
-                s = dl(proxy)
-                if s is not None:
-                    logger.info("benchmark %s served from %s proxy", name, proxy)
-                    series[name] = (s, "USD")
-            except Exception as e:
-                logger.warning("benchmark %s proxy %s failed: %s: %s",
-                               name, proxy, type(e).__name__, e)
-
-    # Check both ends of the requested window. A current quote without
-    # history cannot be rebased. Prefer an independent index feed before
-    # another Yahoo symbol or the ETF proxy; never splice their levels.
-    latest = max((s.index[-1].date() for s, _ in series.values()), default=None)
-    primary = series.pop("CSI 300", None)
-    best = None
-    candidate = primary[0] if primary else None
-    for ticker in ("000300.SS", "Tencent sh000300", "399300.SZ", "510300.SS"):
-        try:
-            if ticker == "Tencent sh000300":
-                candidate = _tencent_csi_closes(fetch_start, end)
-            elif ticker != "000300.SS":
-                candidate = dl(ticker)
-            if candidate is None or len(candidate) < 2:
-                continue
-            first, last = candidate.index[0].date(), candidate.index[-1].date()
-            if not first.isoformat() <= start < last.isoformat():
-                continue
-            if best is None or last > best.index[-1].date():
-                best = candidate
-            if latest is None or (latest - last).days <= 4:
-                break
-        except Exception as exc:
-            logger.warning("CSI 300 history from %s failed: %s", ticker, exc)
-    if best is not None:
-        series["CSI 300"] = (best, "CNY")
-
-    results: dict[str, list] = {}
-    for name, (s, ccy) in series.items():
-        rates = _fx_history(ccy, fetch_start) if ccy != "CNY" else []
-        rd = [r[0] for r in rates]
-        rv = [r[1] for r in rates]
-        rows = []
-        for ts, close in zip(s.index, s):
-            d = pd.to_datetime(ts).strftime("%Y-%m-%d")
-            v = float(close)
-            if ccy != "CNY":
-                if not rd:
-                    rows = []
-                    break  # no sane FX series — drop rather than mislead
-                i = bisect.bisect_right(rd, d) - 1
-                if i < 0:
-                    continue
-                v *= rv[i]
-            rows.append({"date": d, "close": v})
-        if rows:
-            results[name] = rows
-    if results:
-        # A series that failed every fetch would otherwise vanish from the
-        # chart for the whole cache TTL — backfill it from the last complete
-        # response, and keep partial results cached only briefly so the gap
-        # heals on the next request instead of an hour later.
-        lastgood_key = f"benchmarks_cny_lastgood:{start}"
-        prev = dict(pc.get(lastgood_key) or {})
-        if "CSI 300" in prev and not _csi_covers_start(prev["CSI 300"], start):
-            del prev["CSI 300"]
-        # Freshness is judged on what we actually fetched. Counting backfilled
-        # series as "complete" made the response look healthy, cached it for
-        # the full TTL and re-armed lastgood's 7-day TTL with the same stale
-        # copy — a ratchet that kept the chart on an old date indefinitely.
-        complete = all(name in results for name, _, _ in expected)
-        # Only refresh lastgood with what we fetched ourselves; never write a
-        # backfilled series back, or its age becomes unknowable.
-        pc.put(lastgood_key, {**prev, **results}, ttl=7 * 86400)
-        cutoff = (_dt.date.today() - _dt.timedelta(days=_LASTGOOD_MAX_AGE_DAYS)).isoformat()
-        for name, _, _ in expected:
-            if name in results or name not in prev or not prev[name]:
-                continue
-            stale_to = prev[name][-1]["date"]
-            if stale_to < cutoff:
-                # Past this age the copy stops being a gap-filler and becomes
-                # a wrong answer: the frontend truncates the portfolio side to
-                # the benchmark's last close, so a frozen index silently
-                # freezes the whole comparison. Drop the line instead.
-                logger.error("benchmark %s dropped — lastgood too stale (last close %s)",
-                             name, stale_to)
-                continue
-            results[name] = prev[name]
-            logger.warning("benchmark %s served from lastgood, last close %s",
-                           name, stale_to)
-        # 10 min, not 1h: the hero/perf charts now show a live intraday
-        # portfolio point, so a stale benchmark would skew beating/trailing
-        pc.put(cache_key, results, ttl=600 if complete else 120)
-    return results
-
-
-_MARKET_CCY = {"A股": "CNY", "基金": "CNY", "B股": "HKD", "港股": "HKD",
-               "日股": "JPY", "美股": "USD"}
-
-
-# Plausible {ccy}CNY bounds. Concurrent yfinance downloads (snapshot price
-# fetches racing fx-impact) have been observed returning another symbol's
-# data — e.g. the USDCNY series filled with a JP stock price — which then
-# poisons the 6h cache and blows up fx-impact by orders of magnitude.
-# Reject the whole series if any close falls outside the band.
-_FX_SANE = BOUNDS
-
-
-def _fx_history(ccy: str, start: str) -> list[tuple[str, float]]:
-    """Daily {ccy}CNY closes since start, sorted asc. Cached 6h; [] on failure."""
-    from backend import persistent_cache as _pc
-    key = f"fxhist:{ccy}:{start}"
-    lo, hi = _FX_SANE.get(ccy, (0.0, float("inf")))
-    cached = _pc.get(key)
-    if cached is not None:
-        if all(lo <= c <= hi for _, c in cached):
-            return cached
-        # poisoned pre-validation cache entry — drop and refetch
-        _pc.delete(key)
-    rows: list[tuple[str, float]] = []
-    try:
-        import yfinance as yf
-        import pandas as pd
-        end = (pd.Timestamp.now() + pd.DateOffset(days=1)).strftime("%Y-%m-%d")
-        hist = yf.download(f"{ccy}CNY=X", start=start, end=end,
-                           progress=False, auto_adjust=True)
-        if hist is not None and not hist.empty:
-            if isinstance(hist.columns, pd.MultiIndex):
-                # select by explicit ticker label so a response carrying a
-                # different symbol's columns raises instead of slipping through
-                close = hist[("Close", f"{ccy}CNY=X")]
-            else:
-                close = hist["Close"]
-            close = close.dropna()
-            rows = [(pd.to_datetime(d).strftime("%Y-%m-%d"), float(c))
-                    for d, c in zip(close.index, close)]
-    except Exception:
-        rows = []
-    if rows and not all(lo <= c <= hi for _, c in rows):
-        logger.warning("fx history %sCNY rejected: values out of sane range "
-                       "[%s, %s] (yfinance cross-talk?)", ccy, lo, hi)
-        rows = []
-    if rows:
-        _pc.put(key, rows, ttl=6 * 3600)
-    return rows
+    """CNY benchmark series with a lead-in for the opening reference."""
+    return portfolio_benchmarks.get_benchmarks(start)
 
 
 @router.get("/fx-impact")
 def get_fx_impact(user_id: str = Depends(get_current_user)):
-    """YTD FX contribution to the CNY-denominated TWR.
-
-    Per snapshot interval: fx return = sum of prev-day currency weights
-    (equity MVs from market_data over net_assets) x FX moves; chained
-    geometrically. Local (currency-hedged) return is the residual
-    (1+total)/(1+fx)-1. Approximation: foreign-currency cash and margin
-    loans are not in market_data, so their FX exposure is excluded.
-    """
-    path = _require_db()
-    import datetime as _dt
-    import bisect
-    import json as _j
-    from backend.services.portfolio_db import get_conn
-    jan1 = opening_day(book_day().year).isoformat()
-    with get_conn(path) as conn:
-        snaps = conn.execute(
-            "SELECT COALESCE(priced_on,date(date,'-1 day')), net_assets, capital, unit_nav, market_data, cash_json "
-            "FROM daily_snapshots WHERE user_id=? AND COALESCE(priced_on,date(date,'-1 day'))>=? "
-            "AND net_assets IS NOT NULL ORDER BY date ASC",
-            (user_id, jan1)).fetchall()
-    series = []
-    for date, na, cap, unav, md, cj in snaps:
-        val = unav if (unav is not None and unav > 0) else (
-            na / cap if cap and cap > 0 and na is not None else None)
-        if val is not None and na and na > 0:
-            series.append((date, val, na, md, cj))
-    if len(series) < 2:
-        return {}
-
-    fx_start = (_dt.date.fromisoformat(series[0][0]) - _dt.timedelta(days=10)).isoformat()
-    hist: dict[str, tuple[list[str], list[float]]] = {}
-    for ccy in ("USD", "HKD", "JPY"):
-        rows = _fx_history(ccy, fx_start)
-        if rows:
-            hist[ccy] = ([r[0] for r in rows], [r[1] for r in rows])
-    if not hist:
-        return {}
-
-    def rate_on(ccy: str, date: str) -> float | None:
-        if ccy == "CNY":
-            return 1.0
-        h = hist.get(ccy)
-        if not h:
-            return None
-        i = bisect.bisect_right(h[0], date) - 1
-        return h[1][i] if i >= 0 else None
-
-    def ccy_weights(md_raw, cash_raw, date: str, net_assets: float) -> dict[str, float] | None:
-        if not md_raw:
-            return None
-        try:
-            md = _j.loads(md_raw)
-        except Exception:
-            return None
-        out: dict[str, float] = {}
-        for mkt, v in md.items():
-            ccy = _MARKET_CCY.get(mkt, "USD")
-            if isinstance(v, dict):
-                # legacy nested {ccy: native MV} format (2026-03 early rows)
-                for c, native in v.items():
-                    r = rate_on(c, date)
-                    if r is None or not isinstance(native, (int, float)):
-                        return None
-                    out[c] = out.get(c, 0.0) + native * r
-            elif isinstance(v, (int, float)):
-                out[ccy] = out.get(ccy, 0.0) + v
-        # Signed per-currency cash/liability exposure (recorded since
-        # 2026-07); folds margin loans in — exact from that date onward
-        if cash_raw:
-            try:
-                for c, v in _j.loads(cash_raw).items():
-                    if isinstance(v, (int, float)):
-                        out[c] = out.get(c, 0.0) + v
-            except Exception:
-                pass
-        return {c: mv / net_assets for c, mv in out.items()}
-
-    tot_f = fx_f = 1.0
-    covered = 0
-    for i in range(1, len(series)):
-        d0, v0, na0, md0, cj0 = series[i - 1]
-        d1, v1 = series[i][0], series[i][1]
-        tot_f *= v1 / v0
-        w = ccy_weights(md0, cj0, d0, na0)
-        if w is None:
-            continue
-        r_fx = 0.0
-        ok = True
-        for ccy, wt in w.items():
-            if ccy == "CNY":
-                continue
-            r0, r1 = rate_on(ccy, d0), rate_on(ccy, d1)
-            if not r0 or not r1:
-                ok = False
-                break
-            r_fx += wt * (r1 / r0 - 1)
-        if ok:
-            fx_f *= 1 + r_fx
-            covered += 1
-    if covered != len(series) - 1:
-        return {}
-    return {
-        "total_pct": round((tot_f - 1) * 100, 2),
-        "fx_pp": round((fx_f - 1) * 100, 2),
-        "local_pct": round((tot_f / fx_f - 1) * 100, 2),
-        "start": series[0][0],
-        "end": series[-1][0],
-    }
+    """FX contribution over the current book's official closes."""
+    return portfolio_benchmarks.get_fx_impact(_require_db(), user_id)
 
 
 @router.get("/risk")
@@ -1638,222 +1245,19 @@ def export_excel(user_id: str = Depends(get_current_user)):
 
 # ── Portfolio Event Feeds ──────────────────────────────────
 
-import time
-from urllib.request import urlopen, Request
-import json as _json
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-_event_cache: dict[str, tuple[float, list]] = {}  # key → (timestamp, data)
-_EVENT_TTL_NEWS = 600   # 10 min
-_EVENT_TTL_OTHER = 3600  # 1 hour
-
-
-def _cached_or_fetch(cache_key: str, ttl: int, fetch_fn):
-    """Return cached data or call fetch_fn and cache result."""
-    entry = _event_cache.get(cache_key)
-    if entry and (time.time() - entry[0]) < ttl:
-        return entry[1]
-    data = fetch_fn()
-    _event_cache[cache_key] = (time.time(), data)
-    return data
-
-
-def _fmp_get(path: str, apikey: str, params: str = "") -> list:
-    """Quick FMP API GET, returns list or []."""
-    if not apikey:
-        return []
-    url = f"https://financialmodelingprep.com/api/v3/{path}?apikey={apikey}{params}"
-    try:
-        req = Request(url, headers={"User-Agent": "ValueScope/1.0"})
-        with urlopen(req, timeout=10) as resp:
-            data = _json.loads(resp.read())
-            return data if isinstance(data, list) else []
-    except Exception as e:
-        logger.warning(f"FMP API error ({path}): {e}")
-        return []
-
-
-def _get_tickers_by_market(db_path: str, user_id: str = "local") -> dict[str, list[dict]]:
-    """Group open tickers by market type."""
-    from backend.services.portfolio_db import get_conn, get_open_tickers
-    conn = get_conn(db_path)
-    tickers = get_open_tickers(conn, user_id=user_id)
-    conn.close()
-    groups: dict[str, list[dict]] = {"us": [], "hk": [], "ashare": [], "jp": []}
-    for t in tickers:
-        mk = (t.get("market") or "").upper()
-        tk = t["ticker"]
-        if mk in ("SHZ", "SHA", "BJ") or tk.endswith((".SZ", ".SS", ".BJ")):
-            groups["ashare"].append(t)
-        elif mk == "HKSE" or tk.endswith(".HK"):
-            groups["hk"].append(t)
-        elif tk.endswith(".T"):
-            groups["jp"].append(t)
-        else:
-            groups["us"].append(t)
-    return groups
-
-
 @router.get("/news")
-def portfolio_news(apikey: str = Query("", description="FMP API key"), user_id: str = Depends(get_current_user)):
-    """Aggregated news for all portfolio holdings."""
-    path = _require_db()
-    apikey = apikey or os.environ.get("FMP_API_KEY", "")
-
-    def _fetch():
-        groups = _get_tickers_by_market(path, user_id=user_id)
-        all_news = []
-
-        # FMP news for US + HK stocks
-        fmp_tickers = [t["ticker"] for t in groups["us"] + groups["hk"]]
-        if fmp_tickers and apikey:
-            # FMP accepts comma-separated symbols
-            symbols = ",".join(fmp_tickers[:20])  # limit to 20
-            items = _fmp_get("stock_news", apikey, f"&tickers={symbols}&limit=30")
-            for item in items:
-                all_news.append({
-                    "title": item.get("title", ""),
-                    "url": item.get("url", ""),
-                    "source": item.get("site", ""),
-                    "date": item.get("publishedDate", ""),
-                    "ticker": item.get("symbol", ""),
-                    "image": item.get("image", ""),
-                })
-
-        # A-share news via akshare
-        for t in groups["ashare"][:10]:
-            try:
-                import akshare as ak
-                code = t["ticker"].split(".")[0]
-                df = ak.stock_news_em(symbol=code)
-                if df is not None and not df.empty:
-                    for _, row in df.head(3).iterrows():
-                        all_news.append({
-                            "title": str(row.get("新闻标题", "")),
-                            "url": str(row.get("新闻链接", "")),
-                            "source": str(row.get("文章来源", "东方财富")),
-                            "date": str(row.get("发布时间", "")),
-                            "ticker": t["ticker"],
-                            "image": "",
-                        })
-            except Exception as e:
-                logger.warning(f"akshare news error for {t['ticker']}: {e}")
-
-        # Sort by date descending
-        all_news.sort(key=lambda x: x.get("date", ""), reverse=True)
-        return all_news[:50]
-
-    return _cached_or_fetch(f"news:{path}:{user_id}", _EVENT_TTL_NEWS, _fetch)
+def portfolio_news(apikey: str = "", user_id: str = Depends(get_current_user),
+                      provider_key: Annotated[str, Header(alias="X-FMP-Key")] = ""):
+    return portfolio_events.fetch("news", _require_db(), user_id, provider_key or apikey)
 
 
 @router.get("/earnings-calendar")
-def portfolio_earnings(apikey: str = Query("", description="FMP API key"), user_id: str = Depends(get_current_user)):
-    """Upcoming and recent earnings for portfolio holdings."""
-    path = _require_db()
-    apikey = apikey or os.environ.get("FMP_API_KEY", "")
-
-    def _fetch():
-        from datetime import datetime, timedelta
-        groups = _get_tickers_by_market(path, user_id=user_id)
-        events = []
-
-        fmp_tickers = groups["us"] + groups["hk"] + groups["jp"]
-        ticker_names = {t["ticker"]: t.get("name", t["ticker"]) for t in fmp_tickers}
-        ticker_set = set(ticker_names.keys())
-
-        if apikey and fmp_tickers:
-            # Fetch calendar for a date range and filter for our tickers
-            today = datetime.now()
-            from_date = (today - timedelta(days=30)).strftime("%Y-%m-%d")
-            to_date = (today + timedelta(days=90)).strftime("%Y-%m-%d")
-            items = _fmp_get("earning_calendar", apikey,
-                             f"&from={from_date}&to={to_date}")
-
-            for item in items:
-                sym = item.get("symbol", "")
-                if sym not in ticker_set:
-                    continue
-                eps_est = item.get("epsEstimated")
-                eps_act = item.get("eps")
-                status = "reported" if eps_act is not None else "upcoming"
-                events.append({
-                    "ticker": sym,
-                    "name": ticker_names.get(sym, sym),
-                    "date": item.get("date", ""),
-                    "eps_estimated": eps_est,
-                    "eps_actual": eps_act,
-                    "revenue_estimated": item.get("revenueEstimated"),
-                    "revenue_actual": item.get("revenue"),
-                    "status": status,
-                })
-
-        # Sort: upcoming first (by date asc), then reported (by date desc)
-        upcoming = sorted([e for e in events if e["status"] == "upcoming"],
-                          key=lambda x: x["date"])
-        reported = sorted([e for e in events if e["status"] == "reported"],
-                          key=lambda x: x["date"], reverse=True)
-        return upcoming + reported
-
-    return _cached_or_fetch(f"earnings:{path}:{user_id}", _EVENT_TTL_OTHER, _fetch)
+def portfolio_earnings(apikey: str = "", user_id: str = Depends(get_current_user),
+                      provider_key: Annotated[str, Header(alias="X-FMP-Key")] = ""):
+    return portfolio_events.fetch("earnings", _require_db(), user_id, provider_key or apikey)
 
 
 @router.get("/rating-changes")
-def portfolio_ratings(apikey: str = Query("", description="FMP API key"), user_id: str = Depends(get_current_user)):
-    """Recent analyst rating changes for portfolio holdings."""
-    path = _require_db()
-    apikey = apikey or os.environ.get("FMP_API_KEY", "")
-
-    def _fetch():
-        groups = _get_tickers_by_market(path, user_id=user_id)
-        changes = []
-
-        fmp_tickers = groups["us"] + groups["hk"]
-        if apikey and fmp_tickers:
-            from datetime import datetime, timedelta
-            cutoff = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
-
-            def _fetch_grades(t):
-                items = _fmp_get(f"grade/{t['ticker']}", apikey, "&limit=10")
-                result = []
-                for item in items:
-                    dt = item.get("date", "")[:10]
-                    if dt < cutoff:
-                        continue
-                    prev = item.get("previousGrade", "")
-                    new = item.get("newGrade", "")
-                    direction = "maintain"
-                    # Simple upgrade/downgrade detection
-                    buy_words = {"buy", "overweight", "outperform", "strong buy", "positive"}
-                    sell_words = {"sell", "underweight", "underperform", "strong sell", "negative"}
-                    hold_words = {"hold", "neutral", "equal-weight", "market perform", "equal weight", "sector perform", "in-line"}
-                    prev_l, new_l = prev.lower(), new.lower()
-                    prev_rank = 3 if any(w in prev_l for w in buy_words) else (1 if any(w in prev_l for w in sell_words) else 2)
-                    new_rank = 3 if any(w in new_l for w in buy_words) else (1 if any(w in new_l for w in sell_words) else 2)
-                    if new_rank > prev_rank:
-                        direction = "upgrade"
-                    elif new_rank < prev_rank:
-                        direction = "downgrade"
-
-                    result.append({
-                        "ticker": t["ticker"],
-                        "name": t.get("name", t["ticker"]),
-                        "date": dt,
-                        "company": item.get("gradingCompany", ""),
-                        "previous": prev,
-                        "new": new,
-                        "direction": direction,
-                    })
-                return result
-
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                futures = {pool.submit(_fetch_grades, t): t for t in fmp_tickers[:20]}
-                for f in as_completed(futures):
-                    try:
-                        changes.extend(f.result())
-                    except Exception as e:
-                        logger.warning(f"Rating fetch error: {e}")
-
-        changes.sort(key=lambda x: x["date"], reverse=True)
-        return changes
-
-    return _cached_or_fetch(f"ratings:{path}:{user_id}", _EVENT_TTL_OTHER, _fetch)
+def portfolio_ratings(apikey: str = "", user_id: str = Depends(get_current_user),
+                      provider_key: Annotated[str, Header(alias="X-FMP-Key")] = ""):
+    return portfolio_events.fetch("ratings", _require_db(), user_id, provider_key or apikey)

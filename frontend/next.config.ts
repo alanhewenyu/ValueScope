@@ -13,6 +13,8 @@ const nextConfig: NextConfig = {
     ],
   },
   experimental: {
+    // Local holdings and snapshot requests already allow 90s and 120s in the client.
+    ...(BACKEND_URL.startsWith("http://127.0.0.1:") ? { proxyTimeout: 125_000 } : {}),
     optimizePackageImports: ["recharts", "lucide-react"],
   },
   async rewrites() {

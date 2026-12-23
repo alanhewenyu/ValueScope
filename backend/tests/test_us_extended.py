@@ -139,3 +139,177 @@ def test_batch_survives_a_dead_feed(monkeypatch):
 
     monkeypatch.setattr(prices, "_fetch_xueqiu_raw", boom)
     assert prices._fetch_xueqiu_us_batch(["AAPL"]) == {}
+
+
+def _tx_row(symbol, price="313.33", stamp="2026-08-10 16:00:01", currency="USD"):
+    fields = [""] * 37
+    fields[0], fields[2] = f'v_us{symbol}="200', symbol + ".OQ"
+    fields[3], fields[4], fields[30], fields[35] = price, "312.41", stamp, currency
+    return "~".join(fields) + '";'
+
+
+@pytest.fixture
+def outage(monkeypatch):
+    calls = []
+    monkeypatch.setattr(prices, "_price_cache", {})
+    monkeypatch.setattr(prices, "FMP_API_KEY", "")
+    monkeypatch.setattr(prices, "_ny_now", lambda: datetime.datetime(2026, 8, 10, 23, tzinfo=NY))
+
+    def rejected(symbols):
+        calls.append(symbols)
+        raise RuntimeError("400016")
+
+    monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: "", raising=False)
+    monkeypatch.setattr(prices, "_fetch_xueqiu_raw", rejected)
+    monkeypatch.setattr(prices, "_fetch_yfinance", lambda *a: (None, "USD", None))
+    monkeypatch.setattr(prices, "_fetch_tencent_raw", lambda symbols: "\n".join(
+        _tx_row(s[2:]) for s in symbols.split(",")))
+    return calls
+
+
+def test_overnight_outage_uses_dated_close_once(outage):
+    tickers = ["AAPL", "BRK-B", "AAPL"]
+    expected = {"AAPL": (313.33, "USD"), "BRK-B": (313.33, "USD")}
+    assert prices.refresh_all_prices(tickers=tickers) == expected
+    assert prices.refresh_all_prices(tickers=tickers) == expected
+    assert outage == ["AAPL,BRK.B"]
+    assert prices.get_price_session("AAPL") == "close"
+    assert prices.get_previous_close("AAPL") is None
+    assert prices.get_price_as_of("AAPL") == "2026-08-10"
+    assert prices.fetch_price("AAPL", regular_only=True)[0] is None
+
+
+def test_rejected_close_falls_through_without_repeating_failed_batch(outage, monkeypatch):
+    rows = [_tx_row("A", currency="HKD"), _tx_row("B", price="nan"),
+            _tx_row("C", stamp="2026-08-11 16:00:00"), _tx_row("D", stamp="bad"),
+            _tx_row("E", stamp="2026-08-10 15:45:00"), _tx_row("F", stamp="2026-07-01 16:00:00")]
+    monkeypatch.setattr(prices, "_fetch_tencent_raw", lambda _: "\n".join(rows))
+    monkeypatch.setattr(prices, "_fetch_yfinance", lambda *a: (100, "USD", None))
+    assert prices.refresh_all_prices(tickers=list("ABCDEF")) == {s: (100, "USD") for s in "ABCDEF"}
+    assert outage == ["A,B,C,D,E,F"]
+
+
+def test_live_night_kept_during_partial_outage(outage, monkeypatch):
+    monkeypatch.setattr(prices, "_fetch_xueqiu_raw", lambda _: [{"quote": _quote(
+        current_night_session=315, timestamp_night_session=_ms(2026, 8, 10, 22))}])
+    quotes = prices.refresh_all_prices(tickers=["AAPL", "MSFT"])
+    assert quotes == {"AAPL": (315, "USD"), "MSFT": (313.33, "USD")}
+    assert prices.get_price_session("MSFT") == "close"
+
+
+def test_pre_market_still_uses_yahoo_if_xueqiu_unavailable(outage, monkeypatch):
+    monkeypatch.setattr(prices, "_ny_now", lambda: datetime.datetime(2026, 8, 11, 7, tzinfo=NY))
+    monkeypatch.setattr(prices, "_fetch_yfinance", lambda *a: (320, "USD", 313.33))
+    assert prices.refresh_all_prices(tickers=["MSFT"]) == {"MSFT": (320, "USD")}
+    assert outage == ["MSFT"]
+
+
+def test_missing_reference_keeps_xueqiu_price_if_yahoo_fails(outage, monkeypatch):
+    monkeypatch.setattr(prices, "_ny_now", lambda: datetime.datetime(2026, 8, 11, 7, tzinfo=NY))
+    monkeypatch.setattr(prices, "_fetch_xueqiu_raw", lambda _: [{"quote": _quote()}])
+    assert prices.refresh_all_prices(tickers=["AAPL"]) == {"AAPL": (313.33, "USD")}
+    assert prices.get_previous_close("AAPL") is None
+    assert prices.get_price_as_of("AAPL") == "2026-08-10"
+
+
+def _sina_row(symbol="aapl", night="315.00", stamp=None, close="Aug 10 04:00PM EDT",
+              label="Aug 10 10:15PM EDT"):
+    fields = [""] * 38
+    fields[0], fields[1], fields[21] = "Example", "313.33", night
+    fields[24], fields[25], fields[26] = label, close, "312.41"
+    fields[37] = str(stamp or _ms(2026, 8, 10, 22, 15) // 1000)
+    return f'var hq_str_gb_{symbol}="' + ",".join(fields) + '";'
+
+
+def test_overnight_secondary_prices_include_reference(outage, monkeypatch):
+    calls = []
+
+    def batch(symbols):
+        calls.append(symbols)
+        return "\n".join([_sina_row(), _sina_row("brk$b", "311"), _sina_row("other")])
+
+    monkeypatch.setattr(prices, "_fetch_sina_raw", batch)
+    monkeypatch.setattr(prices._time, "time", lambda: prices._ny_now().timestamp())
+    q = prices.refresh_all_prices(tickers=["AAPL", "BRK-B", "MSFT"])
+    assert q == {"AAPL": (315, "USD"), "BRK-B": (311, "USD"), "MSFT": (313.33, "USD")}
+    assert calls == ["gb_aapl,gb_brk$b,gb_msft"]
+    assert prices.get_previous_close("AAPL") == 313.33
+    assert prices.get_price_as_of("AAPL") == "2026-08-11"
+    assert prices.get_price_session("AAPL") == "night"
+    assert prices.get_previous_close("MSFT") is None
+    assert prices.fetch_price("AAPL", regular_only=True)[0] is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"night": "nan"}, {"night": "0"}, {"night": "31.50"}, {"close": "Aug 07 04:00PM EDT"},
+    {"label": "Aug 10 07:59PM EDT"}, {"label": "Aug 10 10:15PM EST"},
+    {"stamp": _ms(2026, 8, 10, 19, 59)//1000}, {"stamp": _ms(2026, 8, 11, 1)//1000},
+])
+def test_reject_bad_overnight_print(outage, monkeypatch, bad):
+    monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: _sina_row(**bad))
+    assert prices.fetch_price("AAPL") == (313.33, "USD")
+    assert prices.get_previous_close("AAPL") is None
+
+
+def test_overnight_after_midnight_and_incomplete_primary(outage, monkeypatch):
+    monkeypatch.setattr(prices, "_fetch_xueqiu_raw", lambda _: [{"quote": _quote()}])
+    monkeypatch.setattr(prices, "_ny_now", lambda: datetime.datetime(2026, 8, 11, 2, tzinfo=NY))
+    monkeypatch.setattr(prices._time, "time", lambda: prices._ny_now().timestamp())
+    monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: _sina_row())
+    assert prices.fetch_price("AAPL") == (315, "USD")
+    assert prices.get_previous_close("AAPL") == 313.33
+    assert prices.get_price_session("AAPL") == "night"
+
+
+def test_overnight_holdings_complete_daily_with_fills(outage, monkeypatch, tmp_path):
+    from backend.services import portfolio_calendar as cal, portfolio_db as db, portfolio_daily, portfolio_fmp
+    from backend.routers import portfolio as api
+
+    now = datetime.datetime(2026, 12, 22, 23, 30, tzinfo=NY)
+    monkeypatch.setattr(prices, "_ny_now", lambda: now)
+    monkeypatch.setattr(prices._time, "time", lambda: now.timestamp())
+    monkeypatch.setattr(cal, "now_cn", lambda: now.astimezone(cal.CN))
+    monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: _sina_row(
+        stamp=_ms(2026, 12, 22, 23, 5)//1000, label="Dec 22 11:05PM EST", close="Dec 22 04:00PM EST"))
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "night.db"))
+    monkeypatch.setattr(db, "PORTFOLIOS", [])
+    monkeypatch.setattr(db, "get_dcf_valuations", lambda: {})
+    monkeypatch.setattr(prices, "get_fx_rates", lambda **kw: {"USD": 7, "CNY": 1})
+    monkeypatch.setattr(portfolio_fmp, "fetch_all_industries", lambda *a, **kw: {})
+    db.init_db()
+    with db.get_conn() as c:
+        db.upsert_account_setting(c, "demo", "cost", cost_method="average")
+        db.upsert_position(c, "AAPL", "Example", "美股", "demo", "USD", 15, 300)
+        c.execute("UPDATE positions SET created_at='2026-08-01'")
+        portfolio_daily.record(c, "local", "demo", "AAPL", "美股", "USD", 5, 314, 1)
+        db.compute_capital(c, {"CNY": 1, "USD": 7})
+    response = api.get_enriched_holdings("local")
+    assert response["summary"]["daily_missing"] == 0
+    assert response["summary"]["daily_pnl_cny"] == pytest.approx((10 * 1.67 + 5 * 1 - 1) * 7)
+    assert response["holdings"][0]["price_session"] == "night"
+
+
+def test_new_year_sunday_night_uses_december_close(outage, monkeypatch):
+    now = datetime.datetime(2027, 1, 3, 21, tzinfo=NY)
+    monkeypatch.setattr(prices, "_ny_now", lambda: now)
+    monkeypatch.setattr(prices._time, "time", lambda: now.timestamp())
+    monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: _sina_row(
+        stamp=_ms(2027, 1, 3, 20, 45)//1000, label="Jan 03 08:45PM EST", close="Dec 31 04:00PM EST"))
+    assert prices.fetch_price("AAPL") == (315, "USD")
+    assert prices.get_price_as_of("AAPL") == "2027-01-04"
+    assert prices.get_previous_close("AAPL") == 313.33
+
+
+def test_broken_primary_row_does_not_block_night_feed(outage, monkeypatch):
+    monkeypatch.setattr(prices, "_fetch_xueqiu_raw", lambda _: [None])
+    monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: _sina_row())
+    assert prices.fetch_price("AAPL") == (315, "USD")
+
+
+def test_night_feed_error_keeps_close_without_replaying_pnl(outage, monkeypatch):
+    def unavailable(_):
+        raise TimeoutError
+    monkeypatch.setattr(prices, "_fetch_sina_raw", unavailable)
+    assert prices.fetch_price("AAPL") == (313.33, "USD")
+    assert prices.get_price_session("AAPL") == "close"
+    assert prices.get_previous_close("AAPL") is None

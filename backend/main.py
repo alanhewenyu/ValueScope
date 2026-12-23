@@ -173,7 +173,7 @@ app.add_middleware(
     allow_origin_regex=r"https://valuescope-.*\.vercel\.app",  # Vercel preview deploys only
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "X-FMP-Key"],
 )
 
 # Cache-Control rules for GET endpoints (path prefix → max-age in seconds)

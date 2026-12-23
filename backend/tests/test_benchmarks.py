@@ -15,7 +15,7 @@ import types
 import pandas as pd
 import pytest
 
-from backend.routers import portfolio as P
+from backend.services import portfolio_benchmarks as P
 
 REAL_TENCENT = P._tencent_csi_closes
 NAMES = ["CSI 300", "S&P 500", "Nasdaq 100", "Hang Seng"]
@@ -30,6 +30,9 @@ class FakeCache:
 
     def get(self, key):
         return self.data.get(key)
+
+    def get_with_age(self, key):
+        return (self.data[key], 0) if key in self.data else None
 
     def put(self, key, value, ttl):
         self.data[key] = value
@@ -240,3 +243,59 @@ def test_independent_index_history_is_used_when_yahoo_returns_one_quote(env, mon
     rows = P.get_benchmarks(start="2026-03-06")["CSI 300"]
     assert rows == [{"date": "2026-03-06", "close": 4660.44},
                     {"date": env.today, "close": 3958.29}]
+
+
+@pytest.fixture
+def dec22(env, monkeypatch):
+    """The US daily bars stop on Monday but the regular close is Tuesday."""
+    from zoneinfo import ZoneInfo
+    monkeypatch.setattr(P, "book_day", lambda: dt.date(2026, 12, 23))
+    monkeypatch.setattr(P, "_fx_history", lambda ccy, start: [
+        ("2026-02-24", 6.8), ("2026-12-22", 7.0)] if ccy == "USD" else [("2026-02-24", 0.9)])
+    yahoo = sys.modules["yfinance"]
+    stamp = dt.datetime(2026, 12, 22, 17, 15, tzinfo=ZoneInfo("America/New_York"))
+    meta = dict(symbol="^NDX", currency="USD", instrumentType="INDEX",
+                regularMarketTime=stamp.timestamp(), regularMarketPrice=111.0)
+
+    def download(ticker, **kw):
+        last = "2026-12-21" if ticker == "^NDX" else "2026-12-22"
+        return pd.concat([_closes(ticker, "2026-03-06", 1), _closes(ticker, last)])
+
+    monkeypatch.setattr(yahoo, "download", download)
+    monkeypatch.setattr(yahoo, "Ticker", lambda sym: types.SimpleNamespace(history_metadata=meta), raising=False)
+    return meta
+
+
+def test_recover_ndx_dated_regular_close_in_cny(env, dec22):
+    rows = P.get_benchmarks("2026-03-06")["Nasdaq 100"]
+    assert rows[-1] == {"date": "2026-12-22", "close": 777.0}
+    assert rows[-2]["date"] == "2026-12-21"
+    assert env.cache.ttls["benchmarks_cny:2026-03-06"] == 600
+
+
+@pytest.mark.parametrize("bad", [dict(symbol="QQQ"), dict(currency="HKD"), dict(instrumentType="ETF"),
+    dict(regularMarketPrice=float("nan")), dict(regularMarketPrice=0), dict(regularMarketTime=0),
+    dict(regularMarketTime=dt.datetime(2026,12,22,19,tzinfo=dt.timezone.utc).timestamp()),
+    dict(regularMarketTime=dt.datetime(2026,12,23,22,tzinfo=dt.timezone.utc).timestamp())])
+def test_missing_close_stays_partial_for_invalid_metadata(env, dec22, bad):
+    dec22.update(bad)
+    rows = P.get_benchmarks("2026-03-06")["Nasdaq 100"]
+    assert rows[-1]["date"] == "2026-12-21"
+    assert env.cache.ttls["benchmarks_cny:2026-03-06"] == 120
+
+
+def test_shorter_history_does_not_overwrite_more_recent_complete_window(env, dec22):
+    key = "benchmarks_cny_lastgood:2026-03-06"
+    prior = _series("2026-03-06", 1) + _series("2026-12-22")
+    env.cache.put(key, {"Nasdaq 100": prior}, ttl=86400)
+    dec22.clear()
+    rows = P.get_benchmarks("2026-03-06")["Nasdaq 100"]
+    assert rows == prior
+    assert env.cache.get(key)["Nasdaq 100"] == prior
+    assert env.cache.ttls["benchmarks_cny:2026-03-06"] == 120
+
+
+def test_cached_response_missing_settled_date_retries_after_two_minutes(env, dec22, monkeypatch):
+    old = {k: _series("2026-03-06", 1) + _series("2026-12-21") for k in NAMES}
+    monkeypatch.setattr(env.cache, "get_with_age", lambda _: (old, 121))
+    assert P.get_benchmarks("2026-03-06")["Nasdaq 100"][-1]["date"] == "2026-12-22"

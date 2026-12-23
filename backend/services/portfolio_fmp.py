@@ -21,6 +21,7 @@ import os
 import time
 import sqlite3
 from datetime import datetime
+from threading import Lock
 
 import requests
 
@@ -31,6 +32,9 @@ from .portfolio_db import current_path
 FMP_API_KEY = os.environ.get("FMP_API_KEY", "")
 FMP_BASE = "https://financialmodelingprep.com/api/v3"
 _CACHE_TTL = 86400 * 30  # 30 days
+_MISS_TTL = 600  # avoid retrying every provider on each dashboard refresh
+_pending = set()
+_pending_lock = Lock()
 
 # ETF description mapping — describes what the ETF tracks (for display)
 _ETF_INDUSTRY = {
@@ -52,23 +56,6 @@ def _ensure_table(db_path=None):
                 fetched_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
             )
         """)
-
-
-def _get_cached(ticker, db_path=None):
-    """Return (sector, industry) from cache if fresh, else None."""
-    try:
-        with sqlite3.connect(db_path or current_path()) as conn:
-            row = conn.execute(
-                "SELECT sector, industry, fetched_at FROM industry_cache WHERE ticker=?",
-                (ticker,),
-            ).fetchone()
-        if row:
-            fetched = datetime.strptime(row[2], '%Y-%m-%d %H:%M:%S')
-            if (datetime.now() - fetched).total_seconds() < _CACHE_TTL:
-                return row[0], row[1]
-    except Exception:
-        pass
-    return None
 
 
 def _cache_result(ticker, sector, industry, db_path=None):
@@ -149,21 +136,10 @@ def _yfinance_fallback(ticker: str) -> tuple[str, str]:
 
 
 def fetch_profile(ticker: str, db_path: str | None = None) -> tuple[str, str]:
-    """Fetch (sector, industry) for a single ticker. Uses cache first."""
-    if not ticker:
-        return '', ''
+    return fetch_all_industries([ticker], db_path).get(ticker, ("", ""))
 
-    if ticker in _ETF_INDUSTRY:
-        sector, industry = _ETF_INDUSTRY[ticker]
-        cached = _get_cached(ticker, db_path)
-        if cached != (sector, industry):
-            _cache_result(ticker, sector, industry, db_path)
-        return sector, industry
 
-    cached = _get_cached(ticker, db_path)
-    if cached and (cached[0] or cached[1]):
-        return cached
-
+def _fetch_uncached(ticker, db_path):
     if FMP_API_KEY:
         try:
             resp = requests.get(
@@ -186,7 +162,7 @@ def fetch_profile(ticker: str, db_path: str | None = None) -> tuple[str, str]:
                     _cache_result(ticker, sector, industry, db_path)
                     return sector, industry
         except Exception as e:
-            logger.warning("FMP profile fetch failed for %s: %s", ticker, e)
+            logger.warning("FMP profile fetch failed (%s)", type(e).__name__)
 
     if _is_chinese_ticker(ticker):
         sector, industry = _akshare_fallback(ticker)
@@ -203,7 +179,7 @@ def fetch_profile(ticker: str, db_path: str | None = None) -> tuple[str, str]:
     return '', ''
 
 
-def _get_all_cached(tickers, db_path=None):
+def _get_all_cached(tickers, db_path=None, *, keep_known=False):
     """Batch fetch all cached entries in a single DB query."""
     if not tickers:
         return {}
@@ -218,24 +194,51 @@ def _get_all_cached(tickers, db_path=None):
         results = {}
         now = datetime.now()
         for row in rows:
-            fetched = datetime.strptime(row[3], '%Y-%m-%d %H:%M:%S')
-            if (now - fetched).total_seconds() < _CACHE_TTL:
-                results[row[0]] = (row[1], row[2])
+            if keep_known and (row[1] or row[2]):
+                results[row[0]] = (row[1] or "", row[2] or "")
+                continue
+            try:
+                fetched = datetime.strptime(row[3], '%Y-%m-%d %H:%M:%S')
+            except (TypeError, ValueError):
+                continue
+            ttl = _CACHE_TTL if row[1] or row[2] else _MISS_TTL
+            if 0 <= (now - fetched).total_seconds() < ttl:
+                results[row[0]] = (row[1] or "", row[2] or "")
         return results
     except Exception:
         return {}
 
 
-def fetch_all_industries(tickers: list[str], db_path: str | None = None) -> dict[str, tuple[str, str]]:
+def _backfill(tickers, path):
+    """After the response, fill only missing profiles in the originating book."""
+    remaining = []
+    with _pending_lock:
+        for t in tickers:
+            if (path, t) not in _pending:
+                _pending.add((path, t))
+                remaining.append(t)
+    if not remaining:
+        return
+    try:
+        fetch_all_industries(remaining, path, keep_known=True)
+    finally:
+        with _pending_lock:
+            _pending.difference_update((path, t) for t in remaining)
+
+
+def fetch_all_industries(tickers: list[str], db_path: str | None = None, *,
+                         background=None, keep_known=False) -> dict[str, tuple[str, str]]:
     """Batch fetch sector/industry for a list of tickers.
 
     Returns {ticker: (sector, industry)}.
     Uses DB cache aggressively; only hits API for uncached tickers.
     """
-    _ensure_table(db_path)
-
-    clean_tickers = [t for t in tickers if t]
-    cached_batch = _get_all_cached(clean_tickers, db_path)
+    clean_tickers = list(dict.fromkeys(t for t in tickers if t))
+    if not clean_tickers:
+        return {}
+    if background is None:
+        _ensure_table(db_path)
+    cached_batch = _get_all_cached(clean_tickers, db_path, keep_known=keep_known or background is not None)
 
     results = {}
     uncached = []
@@ -243,13 +246,16 @@ def fetch_all_industries(tickers: list[str], db_path: str | None = None) -> dict
     for t in clean_tickers:
         if t in _ETF_INDUSTRY:
             results[t] = _ETF_INDUSTRY[t]
-        elif t in cached_batch and (cached_batch[t][0] or cached_batch[t][1]):
+        elif t in cached_batch:
             results[t] = cached_batch[t]
         else:
             uncached.append(t)
 
+    if background is not None and uncached:
+        background.add_task(_backfill, uncached, db_path or current_path())
+        return results
     for i, t in enumerate(uncached):
-        sector, industry = fetch_profile(t, db_path)
+        sector, industry = _fetch_uncached(t, db_path)
         results[t] = (sector, industry)
         if i < len(uncached) - 1:
             time.sleep(0.22)  # ~4.5 req/sec rate limit
