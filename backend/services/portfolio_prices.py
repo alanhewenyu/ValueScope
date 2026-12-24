@@ -447,6 +447,12 @@ def _us_day(stamp):
     return stamp.date() + datetime.timedelta(days=int(stamp.hour >= 20))
 
 
+def _us_close_hour(day):
+    """NYSE equity close for a trading date, in New York local time."""
+    after_thanksgiving = day.month == 11 and day.weekday() == 4 and 23 <= day.day <= 29
+    return 13 if after_thanksgiving or (day.month, day.day) in ((7, 3), (12, 24)) else 16
+
+
 def _us_reference(now, stamp, reference):
     # A last price can still value holdings without being a daily return.
     if _us_day(now).weekday() >= 5:
@@ -467,8 +473,7 @@ def _xueqiu_pick_quote(q: dict, now: datetime.datetime | None = None
 
     Xueqiu carries three prices, each with its own timestamp: ``current``
     (regular session), ``current_ext`` (04:00-09:30 and 16:00-20:00 NY) and
-    ``current_night_session`` (20:00-04:00 NY, the overnight book Yahoo has
-    no data for at all — the reason this feed exists here). All three stay
+    ``current_night_session`` (20:00-04:00 NY, the overnight book). All three stay
     populated after their window closes, so the live one is simply the one
     with the newest timestamp.
 
@@ -523,7 +528,7 @@ def _xueqiu_pick_quote(q: dict, now: datetime.datetime | None = None
         if session == 'night' or (session == 'extended' and when.hour < 16):
             # A pre-market / overnight mark needs the previous regular close.
             base_time = datetime.datetime.fromtimestamp(float(q.get('timestamp') or 0) / 1000, ny)
-            if not 1 <= (_us_day(now) - base_time.date()).days <= 4 or base_time.hour < 16:
+            if not 1 <= (_us_day(now) - base_time.date()).days <= 4 or base_time.hour != _us_close_hour(base_time.date()):
                 prev_close = None
 
     return (price, prev_close, session)
@@ -594,7 +599,7 @@ def _fetch_xueqiu_us_batch(tickers: list[str], regular_only: bool = False,
 
 def get_price_session(ticker: str) -> str | None:
     """US trading session, or 'close' for a valuation without a live print."""
-    if get_price_source(ticker) == 'sina_night':
+    if get_price_source(ticker) in ('sina_night', 'yahoo_night'):
         return 'night' if get_previous_close(ticker) is not None else None
     if get_price_source(ticker) == 'tencent_us_close':
         return 'close'
@@ -651,7 +656,7 @@ def _sina_night_quotes(tickers, now):
                 stamp = datetime.datetime.fromtimestamp(int(fields[37]), now.tzinfo)
                 night = _sina_time(fields[24], stamp.date(), now.tzinfo)
                 close = _sina_time(fields[25], target, now.tzinfo)
-                if (not 16 <= close.hour < 17 or 4 <= night.hour < 20 or 4 <= stamp.hour < 20
+                if (close.hour != _us_close_hour(target) or 4 <= night.hour < 20 or 4 <= stamp.hour < 20
                         or not _us_reference(now, stamp, regular) or not _us_reference(now, night, regular)
                         or not isfinite(price) or price <= 0 or abs(price / regular - 1) > _XQ_SANITY_BAND):
                     continue
@@ -661,12 +666,70 @@ def _sina_night_quotes(tickers, now):
     return result
 
 
+def _fetch_yahoo_night_raw(symbols: str):
+    # Ticker.info omits BOATS trades. Ask for the overnight fields explicitly
+    # and reuse yfinance's session for a single batched request.
+    from yfinance.data import YfData
+    payload = YfData().get_raw_json(
+        'https://query1.finance.yahoo.com/v7/finance/quote',
+        params={'symbols': symbols, 'overnightPrice': 'true', 'formatted': 'false',
+                'region': 'US', 'lang': 'en-US'}, timeout=5)
+    return payload['quoteResponse']['result']
+
+
+def _yahoo_night_quotes(tickers, now):
+    """Pair only current-session trades with the preceding US regular close."""
+    from .portfolio_calendar import close_day
+
+    day = _us_day(now)
+    if not tickers or 4 <= now.hour < 20 or close_day(day, 'US') != day:
+        return {}
+    target = close_day(day - datetime.timedelta(days=1), 'US')
+    by_symbol = {t.upper().replace('.', '-'): t for t in tickers}
+    symbols = list(by_symbol)
+    result = {}
+    for i in range(0, len(symbols), _XQ_BATCH_SIZE):
+        batch = symbols[i:i + _XQ_BATCH_SIZE]
+        try:
+            rows = _fetch_yahoo_night_raw(','.join(batch))
+        except Exception as exc:
+            logger.warning("Yahoo overnight batch unavailable (%s)", type(exc).__name__)
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if (not isinstance(row, dict) or row.get('symbol') not in batch
+                    or row.get('currency') != 'USD' or row.get('marketState') != 'OVERNIGHT'):
+                continue
+            try:
+                price = float(row['overnightMarketPrice'])
+                regular = float(row['regularMarketPrice'])
+                trade = datetime.datetime.fromtimestamp(float(row['overnightMarketTime']), now.tzinfo)
+                close = datetime.datetime.fromtimestamp(float(row['regularMarketTime']), now.tzinfo)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                continue
+            if (close.date() != target or close.hour != _us_close_hour(target)
+                    or 4 <= trade.hour < 20
+                    or not _us_reference(now, trade, regular) or not isfinite(price)
+                    or price <= 0 or abs(price / regular - 1) > _XQ_SANITY_BAND):
+                continue
+            result[by_symbol[row['symbol']]] = (price, 'USD', regular)
+    return result
+
+
 def _live_us_quotes(tickers, dates):
     """Share the same live feed selection for single symbols and holdings."""
     now = _ny_now()
-    primary = _fetch_xueqiu_us_batch(tickers, now=now, dates=dates)
-    out = {t: (quote, 'xueqiu') for t, quote in primary.items()}
-    missing = [t for t in tickers if t not in primary or primary[t][2] is None]
+    night = _yahoo_night_quotes(tickers, now)
+    out = {t: (quote, 'yahoo_night') for t, quote in night.items()}
+    for t in night:
+        dates[t] = _us_day(now).isoformat()
+    remaining = [t for t in tickers if t not in night]
+    if not remaining:
+        return out
+    primary = _fetch_xueqiu_us_batch(remaining, now=now, dates=dates)
+    out.update({t: (quote, 'xueqiu') for t, quote in primary.items()})
+    missing = [t for t in remaining if t not in primary or primary[t][2] is None]
     for t, quote in _sina_night_quotes(missing, now).items():
         out[t] = (quote, 'sina_night')
         dates[t] = _us_day(now).isoformat()
@@ -705,7 +768,7 @@ def _overnight_closes(tickers, dates):
                 stamp = datetime.datetime.strptime(fields[30], '%Y-%m-%d %H:%M:%S')
             except ValueError:
                 continue
-            if not isfinite(price) or price <= 0 or stamp.date() != target or not 16 <= stamp.hour < 17:
+            if not isfinite(price) or price <= 0 or stamp.date() != target or stamp.hour != _us_close_hour(target):
                 continue
             ticker = by_symbol[key]
             dates[ticker] = target.isoformat()
@@ -981,7 +1044,7 @@ def fetch_fund_nav(code: str) -> tuple[float | None, str | None, float | None]:
 
 
 def _fetch_us_extended(t, currency):
-    """Yahoo may have no current US session. Keep the valuation, omit the move."""
+    """Ticker.info can lack a current session. Keep the valuation, omit the move."""
     now = _ny_now()
     try:
         info = t.info
@@ -1186,11 +1249,7 @@ def fetch_price(ticker: str, regular_only: bool = False, *,
             us_sym = _xueqiu_us_symbol(ticker)
             result = (None, None, None)
 
-            # US live quotes: xueqiu first. Yahoo stops at the edges of the
-            # extended session (04:00-20:00 NY) and has nothing at all for
-            # the 20:00-04:00 overnight book — which is Beijing 08:00-16:00,
-            # i.e. the whole local trading day, where the price would
-            # otherwise sit frozen on the 20:00 print.
+            # The overnight batch is live-only. Never reuse it for a snapshot.
             if us_sym and not regular_only and not us_batch_attempted:
                 got = _live_us_quotes([ticker], dates)
                 if ticker in got:
@@ -1254,7 +1313,7 @@ def fetch_price(ticker: str, regular_only: bool = False, *,
         meta = _fund_nav_meta.get(ticker, {}) if _FUND_CODE_RE.match(ticker) else {}
         _price_cache[ticker] = (
             result[0], result[1], result[2], _time.time(), source,
-            dates.get(ticker) if source in ('xueqiu', 'sina_night', 'tencent_us_close') else meta.get('nav_date'),
+            dates.get(ticker) if source in ('xueqiu', 'sina_night', 'yahoo_night', 'tencent_us_close') else meta.get('nav_date'),
             bool(meta.get('stale', False)),
         )
     return result[0], result[1]

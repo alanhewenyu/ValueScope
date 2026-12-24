@@ -160,6 +160,7 @@ def outage(monkeypatch):
         raise RuntimeError("400016")
 
     monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: "", raising=False)
+    monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", lambda _: [], raising=False)
     monkeypatch.setattr(prices, "_fetch_xueqiu_raw", rejected)
     monkeypatch.setattr(prices, "_fetch_yfinance", lambda *a: (None, "USD", None))
     monkeypatch.setattr(prices, "_fetch_tencent_raw", lambda symbols: "\n".join(
@@ -261,7 +262,8 @@ def test_overnight_after_midnight_and_incomplete_primary(outage, monkeypatch):
     assert prices.get_price_session("AAPL") == "night"
 
 
-def test_overnight_holdings_complete_daily_with_fills(outage, monkeypatch, tmp_path):
+@pytest.mark.parametrize("feed", ["sina", "yahoo"])
+def test_overnight_holdings_complete_daily_with_fills(outage, monkeypatch, tmp_path, feed):
     from backend.services import portfolio_calendar as cal, portfolio_db as db, portfolio_daily, portfolio_fmp
     from backend.routers import portfolio as api
 
@@ -271,6 +273,11 @@ def test_overnight_holdings_complete_daily_with_fills(outage, monkeypatch, tmp_p
     monkeypatch.setattr(cal, "now_cn", lambda: now.astimezone(cal.CN))
     monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: _sina_row(
         stamp=_ms(2026, 12, 22, 23, 5)//1000, label="Dec 22 11:05PM EST", close="Dec 22 04:00PM EST"))
+    if feed == "yahoo":
+        monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: "")
+        monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", lambda _: [_yahoo_row(
+            overnightMarketTime=_ms(2026, 12, 22, 23, 5)//1000,
+            regularMarketTime=_ms(2026, 12, 22, 16)//1000)])
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "night.db"))
     monkeypatch.setattr(db, "PORTFOLIOS", [])
     monkeypatch.setattr(db, "get_dcf_valuations", lambda: {})
@@ -313,3 +320,89 @@ def test_night_feed_error_keeps_close_without_replaying_pnl(outage, monkeypatch)
     assert prices.fetch_price("AAPL") == (313.33, "USD")
     assert prices.get_price_session("AAPL") == "close"
     assert prices.get_previous_close("AAPL") is None
+
+
+def _yahoo_row(**overrides):
+    row = dict(symbol="AAPL", currency="USD", marketState="OVERNIGHT",
+               regularMarketPrice=313.33, regularMarketPreviousClose=312.41,
+               regularMarketTime=_ms(2026, 8, 10, 16)//1000,
+               overnightMarketPrice=315, overnightMarketTime=_ms(2026, 8, 10, 22, 50)//1000)
+    return {**row, **overrides}
+
+
+def test_yahoo_night_batch_uses_current_session_and_close(outage, monkeypatch):
+    requests = []
+    def batch(symbols):
+        requests.append(symbols)
+        return [None, _yahoo_row(), _yahoo_row(symbol="BRK-B"), _yahoo_row(symbol="EXTRA")]
+    monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", batch)
+    monkeypatch.setattr(prices._time, "time", lambda: prices._ny_now().timestamp())
+    symbols = ["AAPL", "BRK.B", "MSFT", "AAPL"]
+    marks = prices.refresh_all_prices(tickers=symbols)
+    assert marks == {"AAPL": (315, "USD"), "BRK.B": (315, "USD"), "MSFT": (313.33, "USD")}
+    assert requests == ["AAPL,BRK-B,MSFT"]
+    assert outage == ["MSFT"]
+    assert prices.get_price_session("AAPL") == "night"
+    assert prices.get_price_source("AAPL") == "yahoo_night"
+    assert prices.get_price_as_of("AAPL") == "2026-08-11"
+    assert prices.get_previous_close("AAPL") == 313.33
+    assert prices.get_previous_close("MSFT") is None
+    assert prices.fetch_price("AAPL", regular_only=True)[0] is None
+
+
+@pytest.mark.parametrize("overrides", [
+    dict(overnightMarketTime=_ms(2026, 8, 10, 19, 59)//1000),
+    dict(overnightMarketTime=_ms(2026, 8, 10, 3, 59)//1000),
+    dict(overnightMarketTime=_ms(2026, 8, 10, 23, 10)//1000),
+    dict(regularMarketTime=_ms(2026, 8, 7, 16)//1000),
+    dict(regularMarketTime=_ms(2026, 8, 10, 15)//1000),
+    dict(currency="CAD"), dict(marketState="POSTPOST"), dict(symbol="OTHER"),
+    dict(overnightMarketPrice=float("nan")), dict(regularMarketPrice=0),
+    dict(overnightMarketPrice=45), dict(overnightMarketTime=None),
+])
+def test_yahoo_invalid_never_replays_prior_move(outage, monkeypatch, overrides):
+    monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", lambda _: [_yahoo_row(**overrides)])
+    assert prices.fetch_price("AAPL") == (313.33, "USD")
+    assert prices.get_previous_close("AAPL") is None
+
+
+def test_yahoo_overnight_year_roll_after_midnight(outage, monkeypatch):
+    now = datetime.datetime(2027, 1, 4, 1, tzinfo=NY)
+    monkeypatch.setattr(prices, "_ny_now", lambda: now)
+    monkeypatch.setattr(prices._time, "time", lambda: now.timestamp())
+    monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", lambda _: [_yahoo_row(
+        overnightMarketTime=_ms(2027, 1, 3, 23)//1000,
+        regularMarketTime=_ms(2026, 12, 31, 16)//1000)])
+    assert prices.fetch_price("AAPL") == (315, "USD")
+    assert prices.get_price_as_of("AAPL") == "2027-01-04"
+    assert prices.get_previous_close("AAPL") == 313.33
+
+
+def test_yahoo_outage_still_uses_sina(outage, monkeypatch):
+    def fail(_):
+        raise TimeoutError
+    monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", fail)
+    monkeypatch.setattr(prices, "_fetch_sina_raw", lambda _: _sina_row())
+    assert prices.fetch_price("AAPL") == (315, "USD")
+    assert prices.get_price_source("AAPL") == "sina_night"
+
+
+@pytest.mark.parametrize("hour,expected", [(13, 315), (12, None), (16, None)])
+def test_overnight_after_christmas_uses_early_regular_close(outage, monkeypatch, hour, expected):
+    now = datetime.datetime(2026, 12, 27, 21, tzinfo=NY)
+    monkeypatch.setattr(prices, "_ny_now", lambda: now)
+    monkeypatch.setattr(prices._time, "time", lambda: now.timestamp())
+    monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", lambda _: [_yahoo_row(
+        overnightMarketTime=_ms(2026, 12, 27, 20, 50)//1000,
+        regularMarketTime=_ms(2026, 12, 24, hour)//1000)])
+    assert prices.fetch_price("AAPL")[0] == expected
+    assert prices.get_previous_close("AAPL") == (313.33 if expected else None)
+
+
+def test_no_overnight_request_for_christmas_or_snapshot(outage, monkeypatch):
+    calls = []
+    monkeypatch.setattr(prices, "_ny_now", lambda: datetime.datetime(2026, 12, 24, 21, tzinfo=NY))
+    monkeypatch.setattr(prices, "_fetch_yahoo_night_raw", lambda syms: calls.append(syms))
+    prices.fetch_price("AAPL")
+    prices.fetch_price("AAPL", regular_only=True)
+    assert not calls
