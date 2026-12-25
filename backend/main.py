@@ -3,6 +3,7 @@
 
 import os
 import sys
+import threading
 
 # Add project root to path so `modeling` package is importable
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -46,14 +47,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 import time as _time
 
+from backend import cache, data_cache
 from backend.routers import stock, valuation, relative, portfolio, history, auth, admin
 
-# Pre-load data and modules in background so first requests are faster
-import threading, os
-threading.Thread(target=stock._get_a_share_list, daemon=True).start()
-threading.Thread(target=stock._get_ticker_list, daemon=True).start()
+# Gunicorn replaces the worker every ~2,000 requests, even if they were
+# just health checks. Let Railway pay for optional providers on first use.
+_railway = bool(os.getenv("RAILWAY_ENVIRONMENT"))
+_prewarm = os.getenv("VS_PREWARM", "0" if _railway else "1") == "1"
 
-# Pre-import heavy modules (akshare, pandas, numpy) to avoid first-request penalty (~2s)
+
 def _prewarm_imports():
     try:
         import akshare  # noqa: F401
@@ -62,18 +64,21 @@ def _prewarm_imports():
         from scipy.optimize import brentq  # noqa: F401 — first reverse DCF
     except ImportError:
         pass
-threading.Thread(target=_prewarm_imports, daemon=True).start()
-# Daily portfolio snapshot for web users — cloud only (local Mac uses cron)
-if os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("SNAPSHOT_SCHEDULER") == "1":
+
+
+if _prewarm:
+    for target in (stock._get_a_share_list, stock._get_ticker_list, _prewarm_imports):
+        threading.Thread(target=target, daemon=True).start()
+    _fmp_key = os.getenv("FMP_API_KEY")
+    if _fmp_key:
+        from modeling.data import fetch_forex_data, fetch_market_risk_premium
+        for target in (fetch_forex_data, fetch_market_risk_premium):
+            threading.Thread(target=target, args=(_fmp_key,), daemon=True).start()
+
+# Independent of optional warm-ups. Local Mac uses launchd.
+if _railway or os.getenv("SNAPSHOT_SCHEDULER") == "1":
     from backend.services.snapshot_scheduler import start_scheduler
     start_scheduler()
-
-# Pre-warm forex and market risk premium caches (FMP API, ~3s total)
-_fmp_key = os.environ.get("FMP_API_KEY", "")
-if _fmp_key:
-    from modeling.data import fetch_forex_data, fetch_market_risk_premium
-    threading.Thread(target=fetch_forex_data, args=(_fmp_key,), daemon=True).start()
-    threading.Thread(target=fetch_market_risk_premium, args=(_fmp_key,), daemon=True).start()
 
 
 def _malloc_trim_loop():
@@ -86,14 +91,19 @@ def _malloc_trim_loop():
     backstop for what fragmentation still pins.
     """
     import ctypes
-    import time as _t
     try:
         libc = ctypes.CDLL("libc.so.6")
         libc.malloc_trim  # AttributeError on non-glibc
     except (OSError, AttributeError):
         return  # macOS/musl: allocator returns memory on its own
     while True:
-        _t.sleep(300)
+        _time.sleep(300)
+        # Release expired DataFrames before asking glibc to return free pages.
+        try:
+            data_cache.expire_idle_entries()
+            cache.expire_idle_entries()
+        except Exception:
+            logger.exception("Cache cleanup failed")
         try:
             libc.malloc_trim(0)
         except Exception:
@@ -125,7 +135,7 @@ async def _lifespan(app: FastAPI):
     # MCP streamable-HTTP transport needs its session manager running
     async with valuescope_mcp.session_manager.run():
         stop = threading.Event()
-        if os.getenv("WARM_DCF_EXAMPLES", "1" if os.getenv("RAILWAY_ENVIRONMENT") else "0") == "1":
+        if os.getenv("WARM_DCF_EXAMPLES", "1" if _railway and _prewarm else "0") == "1":
             threading.Thread(target=valuation.warm_examples, args=(stop,),
                              name="dcf-examples", daemon=True).start()
         try:

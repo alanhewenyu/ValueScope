@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import urllib.request
 
@@ -31,54 +32,65 @@ from backend.cache import get as cache_get, put as cache_put, make_key
 from backend.data_cache import (
     get_historical_financials,
     get_company_profile as cached_get_profile,
+    get_yahoo_profile_info,
     update_profile_cache,
 )
 
 router = APIRouter()
 
 # ── Cached stock lists for fast prefix search ──
-_a_share_cache: list[tuple[str, str]] | None = None  # [(code, name), ...]
-_ticker_cache: list[dict] | None = None  # [{"s": symbol, "n": name, "x": exchange}, ...]
+_a_share_cache: dict[str, str] | None = None
+_a_share_lock = threading.Lock()
+_ticker_cache: list[tuple[str, str, str]] | None = None
+_ticker_lock = threading.Lock()
 
 
-def _get_a_share_list() -> list[tuple[str, str]]:
-    """Lazily load and cache A-share code/name list from akshare.
-
-    Falls back to the bundled tickers.json snapshot when akshare fails —
-    it does in production (Railway US), where eastmoney/SSE block the fetch.
-    """
-    global _a_share_cache
-    if _a_share_cache is not None:
-        return _a_share_cache
+def _fetch_a_shares():
     try:
         import akshare as ak
         df = ak.stock_info_a_code_name()
-        _a_share_cache = list(zip(df["code"].tolist(), df["name"].tolist()))
-    except Exception as e:
-        logger.warning("Failed to load A-share list from akshare: %s", e)
-        _a_share_cache = []
-    if not _a_share_cache:
-        _a_share_cache = [
-            (t["s"].split(".")[0], t["n"])
-            for t in _get_ticker_list()
-            if t.get("s", "").endswith((".SS", ".SZ"))
-        ]
-        if _a_share_cache:
-            logger.info("A-share list loaded from bundled snapshot (%d entries)", len(_a_share_cache))
-    return _a_share_cache
+        return list(zip(df["code"].tolist(), df["name"].tolist()))
+    except Exception as exc:
+        logger.warning("A-share list unavailable (%s)", type(exc).__name__)
+        return []
 
 
-_a_share_name_map: dict[str, str] | None = None
+def _refresh_a_shares():
+    global _a_share_cache
+    rows = _fetch_a_shares()
+    if rows:
+        # Replace the index atomically. In-flight searches keep their old view.
+        with _a_share_lock:
+            _a_share_cache = dict(rows)
+
+
+def _a_share_names() -> dict[str, str]:
+    """On Railway serve bundled names immediately during the first live refresh."""
+    global _a_share_cache
+    with _a_share_lock:
+        if _a_share_cache is None:
+            cloud = bool(os.getenv("RAILWAY_ENVIRONMENT"))
+            names = {} if cloud else dict(_fetch_a_shares())
+            if not names:
+                names = {s.split(".")[0]: name for s, name, _ in _get_ticker_list()
+                         if s.endswith((".SS", ".SZ"))}
+            if cloud and not names:  # missing bundle: wait for live data instead
+                names = dict(_fetch_a_shares())
+            elif cloud:
+                threading.Thread(target=_refresh_a_shares, name="a-share-refresh",
+                                 daemon=True).start()
+            _a_share_cache = names
+        return _a_share_cache
+
+
+def _get_a_share_list():
+    return _a_share_names().items()
 
 
 def _a_share_name_zh(normalized: str) -> str:
-    """Chinese short name for an A-share (e.g. 600519.SS → 贵州茅台), else ""."""
-    global _a_share_name_map
     if not is_a_share(normalized):
         return ""
-    if not _a_share_name_map:  # retry while list source was unavailable
-        _a_share_name_map = dict(_get_a_share_list())
-    return _a_share_name_map.get(normalized.split(".")[0], "")
+    return _a_share_names().get(normalized.split(".")[0], "")
 
 
 def _needs_fmp_key(normalized: str) -> bool:
@@ -123,12 +135,16 @@ _FMP_KEY_REQUIRED_DETAIL = {
 }
 
 
-def _get_ticker_list() -> list[dict]:
-    """Load pre-built ticker list (US/HK/JP stocks) from tickers.json."""
+def _get_ticker_list() -> list[tuple[str, str, str]]:
     global _ticker_cache
-    if _ticker_cache is not None:
+    with _ticker_lock:
+        if _ticker_cache is None:
+            _ticker_cache = _load_tickers()
         return _ticker_cache
-    import os
+
+
+def _load_tickers() -> list[tuple[str, str, str]]:
+    """Compact rows in original order, sharing repeated exchange names."""
     _root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
     # backend/static ships in the Docker image; .streamlit is legacy local-only
     for path in (
@@ -137,15 +153,14 @@ def _get_ticker_list() -> list[dict]:
     ):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                _ticker_cache = json.loads(f.read())
-            return _ticker_cache
+                return [(t["s"], t["n"], sys.intern(t.get("x") or ""))
+                        for t in json.load(f)]
         except FileNotFoundError:
             continue
         except Exception as e:
             logger.warning("Failed to load %s: %s", path, e)
     logger.warning("No tickers.json found — local search disabled")
-    _ticker_cache = []
-    return _ticker_cache
+    return []
 
 
 # ── Response models ──
@@ -243,30 +258,29 @@ def search_stocks(
         tickers = _get_ticker_list()
         seen = {r.symbol for r in results}
         # For numeric input like "0700", also try zero-padded HK format "00700.HK"
-        _q_variants = [q_upper]
+        variants = (q_upper,)
         if re.match(r'^\d{1,5}$', q_stripped):
-            _q_variants.append(q_stripped.zfill(5) + ".HK")  # 0700 → 00700.HK
-        # Tier 1: exact symbol match
-        for t in tickers:
-            if any(t["s"] == qv for qv in _q_variants) and t["s"] not in seen:
-                results.append(SearchResult(symbol=t["s"], name=t["n"], exchange=t.get("x", "")))
-                seen.add(t["s"])
+            variants += (q_stripped.zfill(5) + ".HK",)
+        # Keep the ranking and source order. Tuple comparisons avoid creating
+        # two generators per symbol on every autocomplete keystroke.
+        for symbol, name, exchange in tickers:
+            if symbol in variants and symbol not in seen:
+                results.append(SearchResult(symbol=symbol, name=name, exchange=exchange))
+                seen.add(symbol)
                 break
-        # Tier 2: symbol prefix match
         if len(results) < limit:
-            for t in tickers:
-                if any(t["s"].startswith(qv) for qv in _q_variants) and t["s"] not in seen:
-                    results.append(SearchResult(symbol=t["s"], name=t["n"], exchange=t.get("x", "")))
-                    seen.add(t["s"])
+            for symbol, name, exchange in tickers:
+                if symbol.startswith(variants) and symbol not in seen:
+                    results.append(SearchResult(symbol=symbol, name=name, exchange=exchange))
+                    seen.add(symbol)
                     if len(results) >= limit:
                         break
-        # Tier 3: name contains (case-insensitive)
         if len(results) < limit:
             q_lower = q_stripped.lower()
-            for t in tickers:
-                if q_lower in t["n"].lower() and t["s"] not in seen:
-                    results.append(SearchResult(symbol=t["s"], name=t["n"], exchange=t.get("x", "")))
-                    seen.add(t["s"])
+            for symbol, name, exchange in tickers:
+                if q_lower in name.lower() and symbol not in seen:
+                    results.append(SearchResult(symbol=symbol, name=name, exchange=exchange))
+                    seen.add(symbol)
                     if len(results) >= limit:
                         break
 
@@ -341,8 +355,7 @@ def get_profile(
         _price_missing = not profile.get("price") or profile.get("price", 0) <= 0
         if not company_name or company_name == normalized or _price_missing:
             try:
-                import yfinance as yf
-                yf_info = yf.Ticker(normalized).info
+                yf_info = get_yahoo_profile_info(normalized)
                 # Only take yfinance's (English) name when we don't have a real
                 # one — don't clobber a valid Chinese name on a price-only fallback
                 if not company_name or company_name == normalized:
@@ -363,7 +376,8 @@ def get_profile(
                 # yfinance fetch can't poison anything.
                 if company_name and company_name != normalized:
                     profile["companyName"] = company_name
-                update_profile_cache(normalized, profile)
+                if yf_info:
+                    update_profile_cache(normalized, profile)
             except Exception as e:
                 logger.warning("yfinance enrichment failed for %s: %s", normalized, e)
 

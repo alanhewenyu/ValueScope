@@ -8,22 +8,33 @@ from typing import Any
 _lock = threading.Lock()
 _store: dict[str, tuple[float, Any]] = {}  # key -> (expiry_ts, value)
 
-# Maximum cache entries to prevent unbounded growth. Kept small: entries are
-# formatted per-ticker JSON payloads and memory is ~100% of the Railway bill.
+# Limit the number of formatted per-ticker payloads held by a worker.
 _MAX_ENTRIES = 64
 
 
 def get(key: str) -> Any | None:
     """Return cached value if exists and not expired, else None."""
-    entry = _store.get(key)
-    if entry is None:
-        return None
-    expiry, value = entry
-    if time.monotonic() > expiry:
-        # Expired — lazy cleanup
-        _store.pop(key, None)
-        return None
-    return value
+    with _lock:
+        entry = _store.get(key)
+        if entry is None:
+            return None
+        expiry, value = entry
+        if time.monotonic() > expiry:
+            del _store[key]
+            return None
+        return value
+
+
+def _expire_locked():
+    now = time.monotonic()
+    for key, (expiry, _) in list(_store.items()):
+        if now > expiry:
+            del _store[key]
+
+
+def expire_idle_entries():
+    with _lock:
+        _expire_locked()
 
 
 def put(key: str, value: Any, ttl: int = 3600) -> None:
@@ -31,10 +42,7 @@ def put(key: str, value: Any, ttl: int = 3600) -> None:
     with _lock:
         # Evict expired entries if cache is getting large
         if len(_store) >= _MAX_ENTRIES:
-            now = time.monotonic()
-            expired = [k for k, (exp, _) in _store.items() if now > exp]
-            for k in expired:
-                del _store[k]
+            _expire_locked()
             # If still too large, evict oldest entries
             if len(_store) >= _MAX_ENTRIES:
                 oldest = sorted(_store.items(), key=lambda x: x[1][0])

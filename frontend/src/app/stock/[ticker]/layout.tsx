@@ -1,8 +1,7 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
-
-const BACKEND_URL =
-  process.env.BACKEND_URL || "https://valuescope-production.up.railway.app";
+import type { CompanyProfile } from "@/lib/api";
+import { fetchPublicProfile } from "./prefetch";
 
 // Cold tickers can take >10s upstream (akshare); allow the streamed
 // SEO section to finish instead of being killed at the default limit.
@@ -11,18 +10,6 @@ export const maxDuration = 30;
 interface StockLayoutProps {
   children: React.ReactNode;
   params: Promise<{ ticker: string }>;
-}
-
-interface SeoProfile {
-  symbol: string;
-  company_name: string;
-  name_zh?: string;
-  industry?: string;
-  sector?: string;
-  currency?: string;
-  price?: number;
-  description?: string;
-  exchange?: string;
 }
 
 const CURRENCY_SYMBOL: Record<string, string> = {
@@ -34,28 +21,15 @@ const CURRENCY_SYMBOL: Record<string, string> = {
   GBP: "£",
 };
 
-function formatPrice(profile: SeoProfile): string {
+function formatPrice(profile: CompanyProfile): string {
   if (!profile.price) return "";
   const sym = CURRENCY_SYMBOL[profile.currency || "USD"] ?? `${profile.currency} `;
   return `${sym}${profile.price}`;
 }
 
 /** Display name: Chinese short name first for A-shares, else English name. */
-function displayName(profile: SeoProfile, fallback: string): string {
+function displayName(profile: CompanyProfile, fallback: string): string {
   return profile.name_zh || profile.company_name || fallback;
-}
-
-async function fetchSeoProfile(ticker: string): Promise<SeoProfile | null> {
-  try {
-    const res = await fetch(`${BACKEND_URL}/api/stock/profile/${ticker}`, {
-      next: { revalidate: 3600 }, // cache for 1 hour
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as SeoProfile;
-  } catch {
-    return null;
-  }
 }
 
 export async function generateMetadata({
@@ -64,7 +38,7 @@ export async function generateMetadata({
   const { ticker } = await params;
   const decoded = decodeURIComponent(ticker);
 
-  const profile = await fetchSeoProfile(decoded);
+  const profile = await fetchPublicProfile(decoded);
 
   let title: string;
   let description: string;
@@ -108,7 +82,7 @@ export async function generateMetadata({
  *  Real user-visible content (not cloaking) so Google/Baidu get substance
  *  without executing JS or waiting for client-side API calls. */
 async function SeoContent({ ticker }: { ticker: string }) {
-  const profile = await fetchSeoProfile(ticker);
+  const profile = await fetchPublicProfile(ticker);
 
   if (!profile) return null;
 

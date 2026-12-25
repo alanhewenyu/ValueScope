@@ -11,13 +11,16 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from weakref import WeakValueDictionary
 
-from backend import persistent_cache
+from backend import cache, persistent_cache
 
 logger = logging.getLogger("valuescope.data_cache")
 
 _cache: dict[str, tuple[float, dict]] = {}
-_locks: dict[str, threading.Lock] = {}
+# Holders and waiters retain their lock even if the cached data is evicted.
+# Failed fetches and abandoned symbols leave no permanent lock entries.
+_locks = WeakValueDictionary()
 _global_lock = threading.Lock()
 _TTL = 300  # 5 minutes
 _PROFILE_TTL = 600  # 10 minutes
@@ -47,6 +50,7 @@ _DISK_BETA_TTL = 7 * 86400   # 7 days
 # attempts (2026-07-20 OOM incident). Failures are remembered briefly so the
 # burst collapses to one attempt; kept short in case the failure was transient.
 _NO_DATA = "__NO_DATA__"     # marker value in the in-memory cache
+_HK_MISS_TTL = 300
 _NEG_TTL = 1800              # 30 min in memory
 _DISK_NEG_TTL = 6 * 3600     # 6 hours on disk (survives worker recycling)
 
@@ -60,24 +64,43 @@ _neg_profiles: dict[str, tuple[float, dict]] = {}
 _MAX_NEG_PROFILES = 64
 
 
-def _evict_if_needed():
-    """Evict expired entries, then oldest entries if cache exceeds max size."""
-    if len(_cache) <= _MAX_CACHE_ENTRIES:
-        return
-    now = time.monotonic()
-    # Phase 1: remove expired entries
-    expired = [k for k, (ts, _) in _cache.items()
-               if (now - ts) > max(_TTL, _PROFILE_TTL, _BETA_TTL)]
-    for k in expired:
-        _cache.pop(k, None)
-        _locks.pop(k, None)
-    # Phase 2: if still over limit, remove oldest 25%
-    if len(_cache) > _MAX_CACHE_ENTRIES:
-        sorted_keys = sorted(_cache, key=lambda k: _cache[k][0])
-        to_remove = sorted_keys[:len(sorted_keys) // 4 or 1]
-        for k in to_remove:
-            _cache.pop(k, None)
-            _locks.pop(k, None)
+def _entry_ttl(key, value):
+    if key.startswith("profile:"):
+        return _PROFILE_TTL
+    if key.startswith("beta:"):
+        return _BETA_TTL
+    if value == _NO_DATA:
+        return _HK_MISS_TTL if key.endswith(":dual") else _NEG_TTL
+    return _TTL
+
+
+def _expire_locked(now):
+    for key, (ts, value) in list(_cache.items()):
+        if now - ts >= _entry_ttl(key, value):
+            del _cache[key]
+    for key, (ts, _) in list(_neg_profiles.items()):
+        if now - ts >= _NEG_PROFILE_TTL:
+            del _neg_profiles[key]
+
+
+def expire_idle_entries():
+    """The hot layer may sit idle long after the 5-minute financial TTL."""
+    with _global_lock:
+        _expire_locked(time.monotonic())
+
+
+def _remember(key, value):
+    # Copying DataFrames, disk I/O and upstream calls all stay outside this lock.
+    with _global_lock:
+        now = time.monotonic()
+        _neg_profiles.pop(key, None)
+        _cache[key] = (now, value)
+        if len(_cache) > _MAX_CACHE_ENTRIES:
+            _expire_locked(now)
+            if len(_cache) > _MAX_CACHE_ENTRIES:
+                oldest = sorted(_cache, key=lambda k: _cache[k][0])
+                for k in oldest[:len(oldest) // 4 or 1]:
+                    del _cache[k]
 
 
 def _has_valid_price(profile) -> bool:
@@ -97,9 +120,11 @@ def _has_valid_price(profile) -> bool:
 
 def _get_lock(key: str) -> threading.Lock:
     with _global_lock:
-        if key not in _locks:
-            _locks[key] = threading.Lock()
-        return _locks[key]
+        lock = _locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _locks[key] = lock
+        return lock
 
 
 def _neg_cache_key(cache_key, ticker, apikey):
@@ -127,7 +152,7 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
     hk_annual = period == "annual" and is_hk_stock(ticker)
     disk_key = f"fin:{ticker}:{period}" + (":reports-v2" if hk_annual else "")
     # The old six-hour miss could outlive a provider outage or this rollout.
-    miss_ttl = 300 if hk_annual else _NEG_TTL
+    miss_ttl = _HK_MISS_TTL if hk_annual else _NEG_TTL
     cache_key = f"{ticker}:{period}"
 
     def _memory_hit(entry):
@@ -163,14 +188,12 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
         # Warm layer: disk cache survives restarts and covers cold tickers
         disk = persistent_cache.get(disk_key)
         if disk is not None and (not hk_annual or disk.get("_recheck_at", 0) > time.time()):
-            _cache[cache_key] = (time.monotonic(), copy.deepcopy(disk))
-            _evict_if_needed()
+            _remember(cache_key, copy.deepcopy(disk))
             return disk
 
         # Negative disk cache: recent failed fetch — don't hammer the source
         if disk is None and persistent_cache.get(f"finneg:{neg_key}") is not None:
-            _cache[neg_key] = (time.monotonic(), _NO_DATA)
-            _evict_if_needed()
+            _remember(neg_key, _NO_DATA)
             return None
 
         from modeling.data import get_historical_financials as _raw
@@ -194,16 +217,14 @@ def get_historical_financials(ticker, period, apikey, historical_periods):
                     data["_freshness_info"] = {"is_stale": False, "data_source": "api"}
 
         if data is not None:
-            _cache[cache_key] = (time.monotonic(), copy.deepcopy(data))
-            _evict_if_needed()
+            _remember(cache_key, copy.deepcopy(data))
             # Retained copies must expire on the original deadline even during an outage.
             if data is not disk:
                 persistent_cache.put(disk_key, data, _DISK_FIN_TTL)
         else:
             # Remember the failure so the other endpoints serving this page
             # visit (and the crawler's next sweep) don't repeat the fetch.
-            _cache[neg_key] = (time.monotonic(), _NO_DATA)
-            _evict_if_needed()
+            _remember(neg_key, _NO_DATA)
             persistent_cache.put(f"finneg:{neg_key}", True, miss_ttl if hk_annual else _DISK_NEG_TTL)
 
         return data
@@ -229,14 +250,12 @@ def get_beta(ticker):
 
         disk = persistent_cache.get(cache_key)
         if disk is not None:
-            _cache[cache_key] = (time.monotonic(), disk)
-            _evict_if_needed()
+            _remember(cache_key, disk)
             return disk
 
         from modeling.data import _calculate_beta_akshare
         beta = _calculate_beta_akshare(ticker)
-        _cache[cache_key] = (time.monotonic(), beta)
-        _evict_if_needed()
+        _remember(cache_key, beta)
         persistent_cache.put(cache_key, beta, _DISK_BETA_TTL)
         return beta
 
@@ -314,8 +333,7 @@ def get_company_profile(ticker, apikey='', _force=False):
         if aged is not None:
             disk, age = aged
             if _has_valid_price(disk):
-                _cache[cache_key] = (time.monotonic(), copy.deepcopy(disk))
-                _evict_if_needed()
+                _remember(cache_key, copy.deepcopy(disk))
                 if age >= _DISK_PROFILE_FRESH:
                     _schedule_profile_refresh(ticker, apikey)
                 return disk
@@ -363,19 +381,41 @@ def get_company_profile(ticker, apikey='', _force=False):
         _incomplete = ((_needs_shares and not profile.get('outstandingShares'))
                        or not _has_valid_price(profile))
         if not _incomplete:
-            _neg_profiles.pop(cache_key, None)
-            _cache[cache_key] = (time.monotonic(), copy.deepcopy(profile))
-            _evict_if_needed()
+            _remember(cache_key, copy.deepcopy(profile))
             persistent_cache.put(cache_key, profile, _DISK_PROFILE_TTL)
         else:
-            if len(_neg_profiles) >= _MAX_NEG_PROFILES:
-                now = time.monotonic()
-                for k in [k for k, (ts, _) in _neg_profiles.items()
-                          if now - ts > _NEG_PROFILE_TTL] or \
-                         [min(_neg_profiles, key=lambda k: _neg_profiles[k][0])]:
-                    _neg_profiles.pop(k, None)
-            _neg_profiles[cache_key] = (time.monotonic(), copy.deepcopy(profile))
+            entry = (time.monotonic(), copy.deepcopy(profile))
+            with _global_lock:
+                _neg_profiles[cache_key] = entry
+                if len(_neg_profiles) > _MAX_NEG_PROFILES:
+                    oldest = min(_neg_profiles, key=lambda k: _neg_profiles[k][0])
+                    del _neg_profiles[oldest]
         return profile
+
+
+def get_yahoo_profile_info(ticker):
+    """Coalesce the public A/HK fallback after a missing primary name or quote.
+
+    A cold page can have several visitors even after one prefetch times out.
+    Hold only the fields the profile uses, including short-lived empty results.
+    The caller always checks primary data before consulting this fallback.
+    """
+    key = cache.make_key("yahoo-profile", ticker)
+    with _get_lock(key):
+        info = cache.get(key)
+        if info is not None:
+            return info
+        try:
+            import yfinance as yf
+            raw = yf.Ticker(ticker).info or {}
+            fields = ("longName", "shortName", "industry", "sector", "currentPrice",
+                      "regularMarketPrice", "marketCap", "longBusinessSummary")
+            info = {field: raw[field] for field in fields if field in raw}
+        except Exception as exc:
+            logger.warning("Yahoo profile unavailable for %s (%s)", ticker, type(exc).__name__)
+            info = {}
+        cache.put(key, info, ttl=15)
+        return info
 
 
 def update_profile_cache(ticker, profile):
@@ -390,9 +430,9 @@ def update_profile_cache(ticker, profile):
         # Enrichment filled shares/name but the quote is still missing — don't
         # persist a price=0 profile (it poisons WACC for the whole TTL). Drop
         # any existing entry so the next request refetches instead.
-        _cache.pop(cache_key, None)
+        with _global_lock:
+            _cache.pop(cache_key, None)
         persistent_cache.delete(cache_key)
         return
-    _neg_profiles.pop(cache_key, None)
-    _cache[cache_key] = (time.monotonic(), copy.deepcopy(profile))
+    _remember(cache_key, copy.deepcopy(profile))
     persistent_cache.put(cache_key, profile, _DISK_PROFILE_TTL)

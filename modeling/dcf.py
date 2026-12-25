@@ -45,7 +45,8 @@ def calculate_wacc(base_year_data, company_profile, apikey, verbose=True, forex_
             forex_data = {}
     else:
         # Only fetch forex if no pre-fetched rate and currencies might differ
-        forex_data = {} if forex_rate else fetch_forex_data(apikey)
+        same_currency = base_year_data.get('Reported Currency', 'USD') == company_profile.get('currency', 'USD')
+        forex_data = {} if forex_rate or same_currency else fetch_forex_data(apikey)
         market_risk_premium_data = fetch_market_risk_premium(apikey)
         total_equity_risk_premium = market_risk_premium_data.get(mapped_country, 5.0) / 100
 
