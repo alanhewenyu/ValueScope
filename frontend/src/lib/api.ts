@@ -1080,8 +1080,17 @@ export async function updateMargin(data: MarginInput): Promise<{ ok: boolean }> 
 
 export interface BenchmarkPoint { date: string; close: number; }
 
-export async function getBenchmarks(start: string, signal?: AbortSignal): Promise<Record<string, BenchmarkPoint[]>> {
-  return fetchAPI<Record<string, BenchmarkPoint[]>>(`/api/portfolio/benchmarks?start=${start}`, { signal });
+export interface BenchmarkResponse {
+  series: Record<string, BenchmarkPoint[]>;
+  delays: Record<string, { sessions: number; last: string; expected: string }>;
+}
+
+export async function getBenchmarks(start: string, asOf: string, signal?: AbortSignal): Promise<BenchmarkResponse> {
+  const query = new URLSearchParams({ start, as_of: asOf });
+  const data = await fetchAPI<BenchmarkResponse | BenchmarkResponse["series"]>(
+    `/api/portfolio/benchmarks?${query}`, { signal });
+  // Older workers return only price series until the backend restarts.
+  return "series" in data ? data as BenchmarkResponse : { series: data, delays: {} };
 }
 
 export interface FxImpact {

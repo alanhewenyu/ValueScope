@@ -426,7 +426,6 @@ export default function PortfolioPage() {
           )}
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 order-last w-full xl:order-none xl:w-auto text-[11px] text-slate-500">
             {updated && <span>{updated} · {locale === "zh" ? "北京时间 · 人民币" : "Beijing · CNY"}</span>}
-            {!!data?.summary.price_dates?.length && <span>{locale === "zh" ? "已知行情日 " : "Dated quotes "}{data.summary.price_dates.join(" / ")}</span>}
             {data?.fx && <FxBanner fx={data.fx} />}
           </div>
           <div className="ml-auto flex flex-wrap gap-1.5 whitespace-nowrap">

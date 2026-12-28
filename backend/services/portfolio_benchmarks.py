@@ -1,11 +1,12 @@
 """CNY benchmark series and the FX attribution of official portfolio closes."""
 import logging
 import threading
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from math import isfinite
 from zoneinfo import ZoneInfo
 
-from backend.services.portfolio_calendar import book_day, close_day, opening_day
+from backend.services.portfolio_calendar import book_day, opening_day
+from backend.services.benchmark_sessions import session_targets, session_delays, us_close_hour
 from backend.services.portfolio_fx import BOUNDS
 
 logger = logging.getLogger(__name__)
@@ -21,9 +22,13 @@ _US_INDICES = {"Nasdaq 100": "^NDX", "S&P 500": "^GSPC"}
 _NY = ZoneInfo("America/New_York")
 
 
-def _us_target():
-    # Match the last settled NAV day, never the live chart estimate.
-    return close_day(book_day() - timedelta(days=1), 'US')
+def _targets():
+    return session_targets(book_day() - timedelta(days=1))
+
+
+def benchmark_delays(series, as_of):
+    # Never expect a live or future point, even for an intraday onboarding NAV.
+    return session_delays(series, min(as_of, book_day() - timedelta(days=1)))
 
 
 def _regular_index_close(yf, symbol, target):
@@ -35,7 +40,7 @@ def _regular_index_close(yf, symbol, target):
             return None
         at = datetime.fromtimestamp(meta["regularMarketTime"], _NY)
         price = float(meta["regularMarketPrice"])
-        if at.date() == target and 16 <= at.hour < 20 and isfinite(price) and price > 0:
+        if at.date() == target and us_close_hour(target) <= at.hour < 20 and isfinite(price) and price > 0:
             return price
     except Exception as exc:
         logger.warning("No confirmed close for %s (%s)", symbol, type(exc).__name__)
@@ -114,8 +119,8 @@ def get_benchmarks(start: str = "2024-01-01"):
             return None
         cached, age = entry
         # A previously complete cache can become partial at the Beijing roll.
-        if age >= 120 and any(not _covers_day(cached.get(k), _us_target().isoformat())
-                              for k in _US_INDICES):
+        if age >= 120 and any(not _covers_day(cached.get(k), day)
+                              for k, day in _targets().items()):
             return None
         if cached is not None and "CSI 300" in cached and not _csi_covers_start(cached["CSI 300"], start):
             return None
@@ -138,8 +143,7 @@ def _fetch_benchmarks(start, cache_key, yf, pd, bisect, _dt, pc):
 
     fetch_start = (_dt.date.fromisoformat(start) - _dt.timedelta(days=10)).isoformat()
     end = (pd.Timestamp.now() + pd.DateOffset(days=1)).strftime("%Y-%m-%d")
-    target = _us_target()
-    target_date = target.isoformat()
+    targets = _targets()
 
     def dl(ticker: str):
         hist = yf.download(ticker, start=fetch_start, end=end,
@@ -177,6 +181,7 @@ def _fetch_benchmarks(start, cache_key, yf, pd, bisect, _dt, pc):
     for name, symbol in _US_INDICES.items():
         if name not in series:
             continue
+        target = date.fromisoformat(targets[name])
         prices, _ = series[name]
         if target in prices.index.date or prices.index[0].date().isoformat() > start:
             continue
@@ -202,7 +207,6 @@ def _fetch_benchmarks(start, cache_key, yf, pd, bisect, _dt, pc):
     # Check both ends of the requested window. A current quote without
     # history cannot be rebased. Prefer an independent index feed before
     # another Yahoo symbol or the ETF proxy; never splice their levels.
-    latest = max((s.index[-1].date() for s, _ in series.values()), default=None)
     primary = series.pop("CSI 300", None)
     best = None
     candidate = primary[0] if primary else None
@@ -219,7 +223,7 @@ def _fetch_benchmarks(start, cache_key, yf, pd, bisect, _dt, pc):
                 continue
             if best is None or last > best.index[-1].date():
                 best = candidate
-            if latest is None or (latest - last).days <= 4:
+            if last.isoformat() >= targets["CSI 300"]:
                 break
         except Exception as exc:
             logger.warning("CSI 300 history from %s failed: %s", ticker, exc)
@@ -260,29 +264,26 @@ def _fetch_benchmarks(start, cache_key, yf, pd, bisect, _dt, pc):
             del prev["CSI 300"]
         # A nonempty but shorter download must not replace a better window.
         # Keep the whole prior series, not individual CNY or proxy prices.
-        cutoff = (book_day() - timedelta(days=_LASTGOOD_MAX_AGE_DAYS)).isoformat()
-        for name in _US_INDICES:
+        # Even a long exchange closure cannot expire the expected close.
+        cap = (book_day() - timedelta(days=_LASTGOOD_MAX_AGE_DAYS)).isoformat()
+        for name, target_date in targets.items():
             old, new = prev.get(name), results.get(name)
-            if not old or not new or old[0]["date"] > start or old[-1]["date"] < cutoff:
+            if not old or not new or old[0]["date"] > start or old[-1]["date"] < min(cap, target_date):
                 continue
             if (new[0]["date"] > start or old[-1]["date"] > new[-1]["date"]
                     or (_covers_day(old, target_date) and not _covers_day(new, target_date))):
                 del results[name]
-        # Freshness is judged on what we actually fetched. Counting backfilled
-        # series as "complete" made the response look healthy, cached it for
-        # the full TTL and re-armed lastgood's 7-day TTL with the same stale
-        # copy — a ratchet that kept the chart on an old date indefinitely.
-        complete = (all(name in results for name, _, _ in expected)
-                    and all(_covers_day(results[k], target_date) for k in _US_INDICES))
-        # Only refresh lastgood with what we fetched ourselves; never write a
-        # backfilled series back, or its age becomes unknowable.
+        # Check completeness before filling gaps so partial downloads retry quickly.
+        complete = all(_covers_day(results.get(k), day) for k, day in targets.items())
+        # Retain the cache across Lunar New Year. Eligibility still depends on
+        # the actual price date, never on when this shared cache was refreshed.
         if results:
-            pc.put(lastgood_key, {**prev, **results}, ttl=7 * 86400)
+            pc.put(lastgood_key, {**prev, **results}, ttl=14 * 86400)
         for name, _, _ in expected:
             if name in results or name not in prev or not prev[name]:
                 continue
             stale_to = prev[name][-1]["date"]
-            if stale_to < cutoff:
+            if stale_to < min(cap, targets[name]):
                 # Past this age the copy stops being a gap-filler and becomes
                 # a wrong answer: the frontend truncates the portfolio side to
                 # the benchmark's last close, so a frozen index silently

@@ -54,16 +54,6 @@ def _series(last_date, n=5):
     return [{"date": d.strftime("%Y-%m-%d"), "close": 100.0} for d in idx]
 
 
-def _bday(date):
-    """The last business day at or before `date`, as an ISO string.
-
-    _closes and _series index on business days, so a calendar date that falls
-    on a weekend silently becomes the Friday before it. Every date these tests
-    assert on goes through here, or the suite fails on Sundays and Mondays.
-    """
-    return pd.bdate_range(end=pd.Timestamp(date), periods=1)[-1].strftime("%Y-%m-%d")
-
-
 def _prev_bday(date):
     """The business day strictly before `date` — one session stale."""
     return (pd.Timestamp(date) - pd.offsets.BDay(1)).strftime("%Y-%m-%d")
@@ -84,7 +74,9 @@ def env(monkeypatch):
     monkeypatch.setitem(sys.modules, "backend.persistent_cache", cache)
     monkeypatch.setattr(P, "_fx_history", lambda ccy, start: [("1970-01-01", 1.0)])
     fail: set[str] = set()
-    today = _bday(dt.date.today())
+    # Fixed ordinary week, independent of today's market holidays and Beijing roll.
+    today = "2026-03-13"
+    monkeypatch.setattr(P, "book_day", lambda: dt.date.fromisoformat(today))
 
     def download(ticker, **kw):
         if ticker in fail:
@@ -126,7 +118,7 @@ def test_lastgood_older_than_the_cap_is_dropped_not_drawn(env):
     so a frozen index freezes the whole comparison — a missing line is the
     honest failure mode.
     """
-    ancient = (dt.date.today()
+    ancient = (dt.date.fromisoformat(env.today)
                - dt.timedelta(days=P._LASTGOOD_MAX_AGE_DAYS + 2)).isoformat()
     env.cache.put("benchmarks_cny_lastgood:2026-03-07",
                   {"Nasdaq 100": _series(ancient)}, ttl=7 * 86400)
@@ -299,3 +291,72 @@ def test_cached_response_missing_settled_date_retries_after_two_minutes(env, dec
     old = {k: _series("2026-03-06", 1) + _series("2026-12-21") for k in NAMES}
     monkeypatch.setattr(env.cache, "get_with_age", lambda _: (old, 121))
     assert P.get_benchmarks("2026-03-06")["Nasdaq 100"][-1]["date"] == "2026-12-22"
+
+
+@pytest.mark.parametrize("day,us,hk,cn", [
+    ("2026-12-25", "2026-12-24", "2026-12-24", "2026-12-25"),
+    ("2026-12-27", "2026-12-24", "2026-12-24", "2026-12-25"),
+    ("2026-02-16", "2026-02-13", "2026-02-16", "2026-02-13"),
+    ("2026-04-07", "2026-04-07", "2026-04-02", "2026-04-07"),
+    ("2026-10-07", "2026-10-07", "2026-10-07", "2026-09-30"),
+    ("2027-01-01", "2026-12-31", "2026-12-31", "2026-12-31"),
+    ("2027-02-12", "2027-02-12", "2027-02-12", "2027-02-04"),
+    ("2027-12-27", "2027-12-27", "2027-12-24", "2027-12-27"),
+])
+def test_market_sessions(day, us, hk, cn):
+    assert P.session_targets(dt.date.fromisoformat(day)) == {
+        "Nasdaq 100": us, "S&P 500": us, "Hang Seng": hk, "CSI 300": cn,
+    }
+
+
+def test_only_missing_sessions_warn_without_rewriting_series(monkeypatch):
+    from backend.routers import portfolio as router
+    rows = {name: [{"date": "2026-12-24", "close": 100}] for name in NAMES}
+    monkeypatch.setattr(P, "get_benchmarks", lambda start: rows)
+    monkeypatch.setattr(P, "book_day", lambda: dt.date(2026, 12, 29))
+    assert router.get_benchmarks() is rows
+    result = router.get_benchmarks(as_of=dt.date(2026, 12, 25))
+    assert result["series"] is rows
+    assert result["delays"] == {"CSI 300": {"sessions": 1, "last": "2026-12-24", "expected": "2026-12-25"}}
+    rows["Nasdaq 100"].append({"date": "2026-12-29", "close": 120})  # live
+    rows["S&P 500"].append({"date": "2026-12-28", "close": 0})
+    delays = router.get_benchmarks(as_of=dt.date(2026, 12, 29))["delays"]
+    assert {k: v["sessions"] for k, v in delays.items()} == {
+        "Nasdaq 100": 1, "S&P 500": 1, "Hang Seng": 1, "CSI 300": 2}
+    assert delays["Nasdaq 100"]["expected"] == "2026-12-28"
+
+
+def test_christmas_eve_early_close_does_not_accept_intraday(dec22):
+    from zoneinfo import ZoneInfo
+    day = dt.date(2026, 12, 24)
+    for hour, minute, expected in [(12, 59, None), (13, 0, 111.0)]:
+        stamp = dt.datetime(2026, 12, 24, hour, minute, tzinfo=ZoneInfo("America/New_York"))
+        dec22.update(regularMarketTime=stamp.timestamp())
+        assert P._regular_index_close(sys.modules["yfinance"], "^NDX", day) == expected
+
+
+@pytest.mark.parametrize("missing", [None, "Hang Seng", "CSI 300"])
+def test_per_market_cache_targets(env, monkeypatch, missing):
+    monkeypatch.setattr(P, "book_day", lambda: dt.date(2026, 12, 28))
+    def download(ticker, **kw):
+        latest = "2026-12-25" if ticker in {"000300.SS", "399300.SZ", "510300.SS"} else "2026-12-24"
+        if (ticker == "^HSI" and missing == "Hang Seng") or (ticker.endswith((".SZ", ".SS")) and missing == "CSI 300"):
+            latest = _prev_bday(latest)
+        return pd.concat([_closes(ticker, "2026-03-06", 1), _closes(ticker, latest)])
+    monkeypatch.setattr(sys.modules["yfinance"], "download", download)
+    P.get_benchmarks("2026-03-06")
+    assert env.cache.ttls["benchmarks_cny:2026-03-06"] == (120 if missing else 600)
+
+
+def test_long_closure_preserves_the_last_expected_csi_close(env, monkeypatch):
+    monkeypatch.setattr(P, "book_day", lambda: dt.date(2027, 2, 15))
+    monkeypatch.setattr(sys.modules["yfinance"], "download",
+                        lambda ticker, **kw: pd.concat([_closes(ticker, "2026-03-06", 1),
+                                                       _closes(ticker, "2027-02-03")]))
+    key = "benchmarks_cny_lastgood:2026-03-06"
+    prior = _series("2026-03-06", 1) + _series("2027-02-04")
+    env.cache.put(key, {"CSI 300": prior}, ttl=14 * 86400)
+    rows = P.get_benchmarks("2026-03-06")
+    assert rows["CSI 300"] == prior
+    assert "CSI 300" not in P.benchmark_delays(rows, dt.date(2027, 2, 12))
+    assert env.cache.ttls[key] > 10 * 86400  # Feb 4 close through Feb 15 reopening.

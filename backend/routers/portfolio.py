@@ -761,9 +761,12 @@ def get_nav_history(user_id: str = Depends(get_current_user)):
 
 
 @router.get("/benchmarks")
-def get_benchmarks(start: str = "2024-01-01"):
-    """CNY benchmark series with a lead-in for the opening reference."""
-    return portfolio_benchmarks.get_benchmarks(start)
+def get_benchmarks(start: str = "2024-01-01", as_of: date | None = None):
+    """Optional NAV pricing date adds market-specific delays outside the shared price cache."""
+    series = portfolio_benchmarks.get_benchmarks(start)
+    if as_of is None:
+        return series
+    return {"series": series, "delays": portfolio_benchmarks.benchmark_delays(series, as_of)}
 
 
 @router.get("/fx-impact")

@@ -132,3 +132,22 @@ test("NDX close after a missing Monday advances the comparison to Tuesday", () =
   assert.equal(result.date, "2026-12-22");
   assert.ok(Math.abs(result.diff + 2) < 1e-9);
 });
+
+test("Benchmark freshness is scoped to the settled close, sharing only identical dates", async () => {
+  const requests = [];
+  const history = createPortfolioHistory({
+    getBenchmarks: async (start, asOf) => { requests.push([start, asOf]); return {series:{}, delays:{}}; },
+  });
+  const start = "2026-03-06";
+  await Promise.all([history.benchmarks(start, "2026-12-25"), history.benchmarks(start, "2026-12-25")]);
+  await history.benchmarks(start, "2026-12-28");
+  assert.deepEqual(requests, [[start,"2026-12-25"], [start,"2026-12-28"]]);
+});
+
+test("Christmas never forward-fills the NAV or the index to create a shared close", () => {
+  const official = [{date:"2026-03-06",val:1}, {date:"2026-12-24",val:1.05}, {date:"2026-12-25",val:1.17}];
+  const ndx = [{date:"2026-03-06",close:100}, {date:"2026-12-24",close:110}];
+  const result = benchmarkWindow(official, ndx);
+  assert.equal(result.date, "2026-12-24");
+  assert.ok(Math.abs(result.diff + 5) < 1e-9);
+});

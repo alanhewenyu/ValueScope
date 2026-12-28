@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo } from "react";
 import { bookDate, openingDate, benchmarkWindow, benchmarkSeries, dateAxis, onOrBefore } from "@/lib/portfolio-comparison";
 import { type PortfolioHistory } from "@/lib/portfolio-history";
 import { formatNumber } from "@/lib/format";
-import { type Snapshot, type NavHistoryPoint, type BenchmarkPoint } from "@/lib/api";
+import { type Snapshot, type NavHistoryPoint, type BenchmarkPoint, type BenchmarkResponse } from "@/lib/api";
 import { pnlColor, pnlSign, pctStr, SectionTitle } from "./PortfolioUI";
 
 // ══════════════════════════════════════════
@@ -90,21 +90,7 @@ function buildIndexedChart(
     alphas.push("vs " + name + " " + (alpha > 0 ? "+" : "") + alpha.toFixed(1) + " pp (" + match.date + ")");
   }
 
-  // Benchmark freshness. A feed that stops updating just draws a shorter
-  // line — nothing tells you the alpha above it is frozen too (NDX sat on
-  // 08-28 for five days in Sep 2026). Name the lag instead.
-  const benchLag = Object.entries(benchData)
-    .map(([name, pts]) => ({
-      name,
-      last: pts.length ? pts[pts.length - 1].date : null,
-      days: pts.length
-        ? Math.round((Date.parse(endDate) - Date.parse(pts[pts.length - 1].date)) / 86400000)
-        : 0,
-    }))
-    .filter((b) => b.last && b.days > 3);
-  // The endpoint serves four series; fewer means one failed to fetch and was
-  // too stale to fall back on.
-  return { portIndexed, portLabel, lastUnitNav, windowRet, startDate, endDate, benchIndexed, yMin, yMax, axis, toX, toY, portPath, paths, yLabels, xLabels, alphas, benchLag };
+  return { portIndexed, portLabel, lastUnitNav, windowRet, startDate, endDate, benchIndexed, yMin, yMax, axis, toX, toY, portPath, paths, yLabels, xLabels, alphas };
 }
 
 export function PerformanceChart({ history, navHistory, snapshots = [], locale, liveLast }: {
@@ -122,10 +108,14 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
   const [showBenchmarks, setShowBenchmarksRaw] = useState<boolean>(() =>
     typeof window !== "undefined" && localStorage.getItem("vs_perf_bench") === "1");
   const setShowBenchmarks = (b: boolean) => { setShowBenchmarksRaw(b); try { localStorage.setItem("vs_perf_bench", b ? "1" : "0"); } catch { /* ignore */ } };
-  const [benchmark, setBenchmark] = useState<{start: string; data: Record<string, BenchmarkPoint[]>} | null>(null);
+  const [benchmark, setBenchmark] = useState<{key: string; data: BenchmarkResponse} | null>(null);
   const earliest = navHistory[0]?.date;
-  const benchData = showBenchmarks && benchmark?.start === earliest ? benchmark?.data : undefined;
-  const benchLoading = view === "twr" && showBenchmarks && !!earliest && benchmark?.start !== earliest;
+  const offset = liveLast ? 2 : 1;
+  const asOf = snapshots.at(-offset)?.date ?? navHistory.at(-offset)?.date;
+  const key = `${earliest}/${asOf}`;
+  const response = showBenchmarks && benchmark?.key === key ? benchmark.data : undefined;
+  const benchData = response?.series;
+  const benchLoading = view === "twr" && showBenchmarks && !!earliest && !!asOf && !response;
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const svgRef = React.useRef<SVGSVGElement>(null);
 
@@ -133,15 +123,15 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
   const pillCls = (active: boolean) => `whitespace-nowrap px-2 py-0.5 text-[10px] rounded-full border cursor-pointer select-none transition-colors ${active ? "bg-blue-600 text-white border-blue-600" : "bg-white dark:bg-gray-900 text-gray-500 border-gray-300 dark:border-gray-700 hover:border-blue-400"}`;
 
   useEffect(() => {
-    if (!benchLoading || !earliest) return;
+    if (!benchLoading || !earliest || !asOf) return;
     const ac = new AbortController();
-    history.benchmarks(earliest).then(data => {
-      if (!ac.signal.aborted) setBenchmark({ start: earliest, data });
+    history.benchmarks(earliest, asOf).then(data => {
+      if (!ac.signal.aborted) setBenchmark({ key, data });
     }).catch(() => {
-      if (!ac.signal.aborted) setBenchmark({ start: earliest, data: {} });
+      if (!ac.signal.aborted) setBenchmark({ key, data: { series: {}, delays: {} } });
     });
     return () => ac.abort();
-  }, [benchLoading, earliest, history]);
+  }, [benchLoading, earliest, asOf, key, history]);
 
   const filteredNav = useMemo(() => {
     if (range === "All") return navHistory;
@@ -173,7 +163,8 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
   const lastPnl = filteredNav[filteredNav.length - 1].pnl;
 
   if (indexed) {
-    const { portIndexed, portLabel, lastUnitNav, windowRet, startDate, endDate, benchIndexed, yMin, yMax, axis, toX, toY, portPath, paths, yLabels, xLabels, alphas, benchLag } = indexed;
+    const { portIndexed, portLabel, lastUnitNav, windowRet, startDate, endDate, benchIndexed, yMin, yMax, axis, toX, toY, portPath, paths, yLabels, xLabels, alphas } = indexed;
+    const benchLag = Object.entries(response?.delays ?? {});
     const benchMissing = showBenchmarks && !benchLoading && alphas.length < 4;
     return (
       <>
@@ -207,7 +198,10 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
               ? "组合与基准按共同收盘日比较，排除盘中估算。缺少期初价格或共同收盘日时暂不计算超额收益。"
               : "Excess returns use official closes only. They require a starting price and a later shared close."}>
             ⚠ {locale === "zh" ? "基准提示 · " : "Benchmarks · "}
-            {benchLag.map((b) => `${b.name} ${locale === "zh" ? "至" : "to"} ${b.last?.slice(5)}（${b.days}${locale === "zh" ? "天" : "d"}）`).join(locale === "zh" ? "、" : ", ")}
+            {benchLag.map(([name, b]) => locale === "zh"
+              ? `${name} 至 ${b.last.slice(5)}（缺 ${b.sessions} 个交易日）`
+              : `${name} to ${b.last.slice(5)} (missing ${b.sessions} trading day${b.sessions === 1 ? "" : "s"})`
+            ).join(locale === "zh" ? "、" : ", ")}
             {benchMissing && (benchLag.length ? (locale === "zh" ? "；" : "; ") : "")}
             {benchMissing && (locale === "zh" ? "部分基准暂无可比区间" : "Some benchmarks lack a comparable period")}
           </div>

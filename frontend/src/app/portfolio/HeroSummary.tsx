@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { bookDate, openingDate, benchmarkWindow, benchmarkSeries, dateAxis, onOrBefore, usableCloses, expectedClose, snapshotPoints } from "@/lib/portfolio-comparison";
 import { type PortfolioHistory } from "@/lib/portfolio-history";
-import { type FxImpact, type BenchmarkPoint } from "@/lib/api";
+import { type FxImpact, type BenchmarkResponse } from "@/lib/api";
 import { pnlColor } from "./PortfolioUI";
 
 export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPerformance, unitNav, unitNavEst, unitNavDate, ytdMwr }: {
@@ -12,7 +12,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
 }) {
   const zh = locale === "zh";
   const [snapshots, setSnapshots] = useState<{ date: string; val: number }[]>([]);
-  const [benchData, setBenchData] = useState<Record<string, BenchmarkPoint[]>>({});
+  const [benchData, setBenchData] = useState<BenchmarkResponse | null>(null);
   const [benchName, setBenchName] = useState<string>(() =>
     (typeof window !== "undefined" && localStorage.getItem("vs_hero_bench")) || "CSI 300");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -32,8 +32,8 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
       if (ac.signal.aborted) return;
       const pts = snapshotPoints(snaps).filter(p => p.date >= ytdStart);
       const nextBenchData = pts.length >= 2
-        ? await history.benchmarks(pts[0].date).catch(() => ({}))
-        : {};
+        ? await history.benchmarks(pts[0].date, pricedDate ?? pts[pts.length - 1].date).catch(() => null)
+        : null;
       if (ac.signal.aborted) return;
 
       // Commit the portfolio and benchmark series together.  Updating them
@@ -55,7 +55,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
       if (!ac.signal.aborted) setFxImpact(r.fx_pp != null ? r as FxImpact : null);
     }).catch(() => { if (!ac.signal.aborted) setFxImpact(null); });
     return () => ac.abort();
-  }, [year, requestedRevision, history]);
+  }, [year, requestedRevision, pricedDate, history]);
 
   if (historyError) return <p role="status" className="mb-3 text-sm text-amber-700">{zh ? "净值快照加载失败，请检查本机后端。" : "Could not load NAV snapshots. Check the local backend."}</p>;
   if (!snapshots.length) return benchLoaded ? <p className="mb-3 text-sm text-gray-500">{zh ? "本期暂无有效净值快照。" : "No valid NAV snapshots for this period."}</p> : null;
@@ -76,7 +76,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
   const benchLabels: Record<string, string> = zh
     ? { "CSI 300": "沪深300", "S&P 500": "标普500", "Nasdaq 100": "纳指100", "Hang Seng": "恒生" }
     : { "CSI 300": "CSI 300", "S&P 500": "S&P 500", "Nasdaq 100": "NDX 100", "Hang Seng": "HSI" };
-  const benchRaw = usableCloses(benchData[benchName] || []);
+  const benchRaw = usableCloses(benchData?.series[benchName] || []);
   const bench = benchmarkSeries(benchRaw, series[0].date, series[series.length - 1].date);
 
   const portRet = (series[series.length - 1].val / series[0].val - 1) * 100;
@@ -127,18 +127,8 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
   const expected = expectedClose(today);
   const waiting = portPricedIso < expected && Number(today.slice(0, 4)) === year;
 
-  // Benchmark freshness, said out loud. The comparison above truncates the
-  // portfolio to the benchmark's last close, so a feed that quietly stops
-  // updating freezes the entire line — that is how NDX sat on 08-28 for five
-  // days in Sep 2026 while the portfolio kept snapshotting. A healthy
-  // benchmark's last close matches the portfolio's own priced date; more than
-  // a few days behind means the feed is lagging (or that market is on
-  // holiday). Past its staleness cap the backend drops the series outright,
-  // which lands here as "unavailable" rather than as a stale line.
-  const benchLagDays = benchEndDate && portPricedIso
-    ? Math.round((Date.parse(portPricedIso) - Date.parse(benchEndDate)) / 86400000)
-    : 0;
-  const benchStale = benchLagDays > 0;
+  // The server counts only missing sessions through the official NAV date.
+  const delay = comparisonRevision === requestedRevision ? benchData?.delays[benchName] : undefined;
   const benchUnavailable = benchLoaded && comparison == null;
 
   return (
@@ -179,17 +169,17 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
             {zh ? `尚无 ${expected.slice(5)} 收盘快照，请核对定时任务。`
               : `Awaiting ${expected.slice(5)} NAV. Check the scheduled snapshot.`}
           </div>}
-          {(benchUnavailable || benchStale) && (
+          {(benchUnavailable || delay) && (
             <div className="text-[10px] text-amber-600 dark:text-amber-500 mt-0.5"
               title={benchUnavailable
                 ? (zh ? "缺少起点行情或共同收盘日，暂时无法计算差额"
                       : "A starting price or shared closing date is missing for this benchmark")
-                : (zh ? `该基准最后收盘为 ${benchEndDate}，比组合的定价日 ${portPricedIso} 落后 ${benchLagDays} 天；差额取最近的共同收盘日（也可能是该市场休市）`
-                      : `This benchmark last closed ${benchEndDate}, ${benchLagDays} days behind the portfolio's ${portPricedIso} pricing date; the comparison uses the last shared close (that market may also be on holiday)`)}>
+                : (zh ? `应有 ${delay?.expected} 的收盘价，超额收益按最近共同收盘日计算。`
+                      : `Expected the ${delay?.expected} close. Excess return uses the last shared close.`)}>
               {benchUnavailable
                 ? (zh ? `⚠ ${benchLabels[benchName]} 基准数据暂不可用` : `⚠ ${benchLabels[benchName]} benchmark unavailable`)
-                : (zh ? `⚠ ${benchLabels[benchName]} 数据延迟 ${benchLagDays} 天 · 最新收盘 ${benchEndDate?.slice(5)}`
-                      : `⚠ ${benchLabels[benchName]} feed ${benchLagDays}d behind · last close ${benchEndDate?.slice(5)}`)}
+                : (zh ? `⚠ ${benchLabels[benchName]} 缺少 ${delay?.sessions} 个交易日 · 上次收盘 ${delay?.last.slice(5)}`
+                      : `⚠ ${benchLabels[benchName]} missing ${delay?.sessions} trading day${delay?.sessions === 1 ? "" : "s"} · last close ${delay?.last.slice(5)}`)}
             </div>
           )}
         </div>

@@ -58,11 +58,12 @@ export function createPortfolioHistory(source: Source) {
     }),
     flows: share(() => source.getAllFlows(500)),
     impact: share(() => source.getFxImpact(), 600_000),
-    benchmarks(start: string) {
-      let load = charts.get(start);
+    benchmarks(start: string, asOf: string) {
+      const key = `${start}/${asOf}`;
+      let load = charts.get(key);
       if (!load) {
-        load = share(() => source.getBenchmarks(start), 600_000);
-        charts.set(start, load);
+        load = share(() => source.getBenchmarks(start, asOf), 600_000);
+        charts.set(key, load);
       }
       return load();
     },
