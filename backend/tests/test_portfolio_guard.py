@@ -69,6 +69,153 @@ def test_reject_unsafe_flex(books, monkeypatch, source):
         assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='dividend_log'").fetchone()
 
 
+def test_daytime_flex_manual_choice(books, monkeypatch):
+    source = statement(day="2026-12-28")
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    item = [{"kind": "cash", "ticker": "USD"}]
+    with db.get_conn() as c:
+        preview = flex.reconcile(c)
+        assert [d["kind"] for d in preview["diffs"]] == ["cash"]
+        assert not preview["stale"] and preview["statement_status"] == "earlier"
+        assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='dividend_log'").fetchone()
+        assert not flex.apply_diffs(c, item)["applied"]
+        rev = preview["revision"]
+        assert flex.ignore_diffs(c, item, revision=rev)["ignored"] == item
+        assert flex.reconcile(c)["ignored"] == 1
+        flex.clear_ignores(c)
+        assert not c.execute("SELECT 1 FROM cash_balances WHERE currency='USD'").fetchone()
+        assert flex.apply_diffs(c, item, revision=rev)["applied"][0]["value"] == 55
+        assert flex.reconcile(c)["diffs"] == []
+
+
+def test_flex_daytime_http_cost_is_one_explicit_decision(books, monkeypatch):
+    source = flex._parse("""<FlexQueryResponse><FlexStatements><FlexStatement accountId="X" toDate="20261228">
+        <OpenPositions><OpenPosition symbol="Q" currency="USD" position="10"
+        openPrice="9.125" costBasisPrice="9.125" markPrice="50"/></OpenPositions>
+        </FlexStatement></FlexStatements></FlexQueryResponse>""")
+    monkeypatch.setattr(flex, "enabled", lambda: True)
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    with db.get_conn(books[0]) as c:
+        db.upsert_position(c, "Q", "Q", "美股", "盈透", "USD", 10, 8)
+    with client_for_books() as client:
+        params = {"book": api._book_key(books[0])}
+        preview = client.get("/ibkr-recon", params=params).json()
+        assert preview["statement_status"] == "earlier" and preview["diffs"] == []
+        assert preview["cost_notes"][0]["ibkr"] == 9.125
+        item = {"kind": "cost", "ticker": "Q"}
+        body = {"revision": preview["revision"], "items": [item]}
+        url = "/ibkr-recon/apply"
+        assert not client.post(url, params=params, json=body).json()["applied"]
+        item["confirmed_cost"] = 9.125
+        assert not client.post(url, params={"book": api._book_key(books[1])}, json=body).json()["applied"]
+        assert client.post(url, params=params, json=body).json()["applied"][0]["value"] == 9.125
+        assert client.get("/ibkr-recon", params=params).json()["cost_notes"] == []
+
+
+@pytest.mark.parametrize("qty,fill,kind", [(15, 5, "qty"), (6, -4, "qty"), (0, -10, "missing_ibkr")])
+def test_daytime_flex_trade_choices(books, monkeypatch, qty, fill, kind):
+    day = "2026-12-28"
+    source = statement(day=day)
+    stmt = source["accounts"]["X"]
+    stmt["trades"] = [dict(ticker="Q", quantity=fill, price=12, fee=0, currency="USD", date=day)]
+    if fill > 0:
+        stmt["trades"] = [dict(ticker="Q", quantity=q, price=p, fee=0.75, currency="USD", date=day)
+                          for q, p in [(2, 9), (3, 14)]]
+    if qty:
+        stmt["positions"] = [dict(ticker="Q", quantity=qty, currency="USD", cost_price=28)]
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    with db.get_conn() as c:
+        db.upsert_position(c, "Q", "Q", "美股", "盈透", "USD", 10, 9)
+        preview = flex.reconcile(c)
+        assert not preview["stale"]
+        if qty:
+            assert [n["ticker"] for n in preview["cost_notes"]] == ["Q"]
+            assert not flex.apply_diffs(c, [{"kind": "cost", "ticker": "Q", "confirmed_cost": 28}],
+                                        revision=preview["revision"])["applied"]
+        if fill > 0:
+            assert not preview["diffs"][0]["buy_check"].get("block")
+            assert preview["diffs"][0]["buy_check"]["new_cost"] == pytest.approx(10.1)
+        result = flex.apply_diffs(c, [{"kind": kind, "ticker": "Q"}], revision=preview["revision"])
+        assert result["applied"] and not result["skipped"]
+        row = c.execute("SELECT quantity,cost_price FROM positions WHERE ticker='Q' AND quantity>0 AND status='open'").fetchone()
+        if qty:
+            assert tuple(row) == (qty, 10.1 if fill > 0 else 9)
+        else:
+            assert not row
+        assert not c.execute("SELECT 1 FROM cash_balances WHERE currency='USD'").fetchone()
+        if fill > 0:
+            fills = c.execute("SELECT day, quantity, price, fee FROM portfolio_activity WHERE ticker='Q' ORDER BY id")
+            assert list(map(tuple, fills)) == [(day, 2, 9, 0.75), (day, 3, 14, 0.75)]
+
+
+def test_daytime_cost_note_requires_exact_single_confirmation(books, monkeypatch):
+    source = statement(day="2026-12-28")
+    source["accounts"]["X"]["positions"] = [
+        dict(ticker=t, quantity=10, currency="USD", cost_price=9.123456) for t in ("Q", "R")]
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    with db.get_conn() as c:
+        for tk in ("Q", "R"):
+            db.upsert_position(c, tk, tk, "美股", "盈透", "USD", 10, 8)
+        preview = flex.reconcile(c)
+        assert all(n["can_confirm_cost"] for n in preview["cost_notes"])
+        assert preview["cost_notes"][0]["ibkr"] == 9.123456
+        rev = preview["revision"]
+        item = dict(kind="cost", ticker="Q")
+        assert not flex.apply_diffs(c, [item], revision=rev)["applied"]
+        assert not flex.apply_diffs(c, [dict(item, confirmed_cost=9.12)], revision=rev)["applied"]
+        confirmed = dict(item, confirmed_cost=9.123456)
+        assert not flex.apply_diffs(c, [confirmed, dict(confirmed, ticker="R")], revision=rev)["applied"]
+        assert flex.apply_diffs(c, [confirmed], revision=rev)["applied"]
+        assert not flex.apply_diffs(c, [dict(confirmed, ticker="R")], revision=rev)["applied"]
+        assert list(map(tuple, c.execute("SELECT ticker,quantity,cost_price FROM positions WHERE broker='盈透' ORDER BY ticker"))) == [
+            ("Q", 10, 9.123456), ("R", 10, 8)]
+        assert not c.execute("SELECT 1 FROM cash_balances WHERE currency='USD'").fetchone()
+
+
+def test_daytime_incomplete_buy_needs_explicit_average(books, monkeypatch):
+    source = statement(day="2026-12-28")
+    stmt = source["accounts"]["X"]
+    stmt["positions"] = [dict(ticker="Q", quantity=15, currency="USD", cost_price=28)]
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    with db.get_conn() as c:
+        db.upsert_position(c, "Q", "Q", "美股", "盈透", "USD", 10, 9)
+        preview = flex.reconcile(c)
+        assert preview["diffs"][0]["buy_check"]["block"] == "no_trade_details"
+        item = {"kind": "qty", "ticker": "Q"}
+        assert not flex.apply_diffs(c, [item], revision=preview["revision"])["applied"]
+        item["confirmed_add"] = dict(before=10, after=15, average=10.1, cost=9, broker="盈透",
+                                     currency="USD", account="X", report_date=stmt["report_date"])
+        assert flex.apply_diffs(c, [item], revision=preview["revision"])["applied"]
+        assert tuple(c.execute("SELECT quantity,cost_price FROM positions WHERE ticker='Q'").fetchone()) == (15, 10.1)
+
+
+@pytest.mark.parametrize("day,fallback", [("2026-12-28", True), ("2026-12-31", False),
+                                         ("2025-12-31", False), ("", False)])
+def test_unusable_flex_still_shows_values(books, monkeypatch, day, fallback):
+    source = statement(day=day, stale=fallback)
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    with db.get_conn() as c:
+        preview = flex.reconcile(c)
+        assert preview["stale"] and preview["diffs"][0]["ibkr"] == 55
+        args = (c, [{"kind": "cash", "ticker": "USD"}])
+        assert not flex.apply_diffs(*args, revision=preview["revision"])["applied"]
+        assert not flex.ignore_diffs(*args, revision=preview["revision"])["ignored"]
+
+
+def test_daytime_flex_rechecks_report_and_newer_activity(books, monkeypatch):
+    source = statement(day="2026-12-28")
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    with db.get_conn() as c:
+        rev = flex.reconcile(c)["revision"]
+        args = (c, [{"kind": "cash", "ticker": "USD"}])
+        source["accounts"]["X"]["cash"]["USD"] = 73
+        assert flex.apply_diffs(*args, revision=rev)["skipped"][0]["reason"] == "stale_diff"
+        assert not flex.ignore_diffs(*args, revision=rev)["ignored"]
+        rev = flex.reconcile(c)["revision"]
+        flex.portfolio_daily.record(c, "local", "盈透", "", "", "USD", 0, None, day="2026-12-29")
+        assert flex.apply_diffs(*args, revision=rev)["skipped"][0]["reason"] == "newer_activity"
+
+
 def test_risk_discloses_cost(books, monkeypatch):
     monkeypatch.setattr(quotes, "refresh_all_prices", lambda **kw: {})
     monkeypatch.setattr(quotes, "fetch_price", lambda *a: (None,None))

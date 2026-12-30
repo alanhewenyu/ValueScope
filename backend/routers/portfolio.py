@@ -849,6 +849,7 @@ class IbkrReconApplyItem(BaseModel):
     kind: str
     ticker: str
     confirmed_add: Optional[ConfirmedAdd] = None
+    confirmed_cost: Optional[FiniteFloat] = Field(default=None, gt=0)
 
 
 class IbkrReconApplyRequest(BaseModel):

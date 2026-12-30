@@ -1144,12 +1144,15 @@ export async function getRisk(): Promise<Partial<RiskData>> {
 
 export type ReconItem = {
   kind: string; ticker: string;
+  confirmed_cost?: number;
   confirmed_add?: { before: number; after: number; average: number; cost: number;
     broker: string; currency: string; account: string; report_date: string };
 };
 
 export interface IbkrReconDiff {
-  buy_check?: {gap: number; covered: number; count: number; broker: string; currency: string; cost: number; block?: string};
+  buy_check?: {gap: number; covered: number; count: number; broker: string; currency: string; cost: number; new_cost?: number; block?: string};
+  currency?: string;
+  can_confirm_cost?: boolean;
   kind: "qty" | "cost" | "missing_tracker" | "missing_ibkr" | "cash";
   ticker: string;
   tracker: number | null;
@@ -1164,15 +1167,10 @@ export interface IbkrRecon {
   checked_positions: number;
   trade_count: number;
   diffs: IbkrReconDiff[];
-  // Advisory only: Flex reports tax-lot (FIFO) basis, which permanently
-  // diverges from TWS/tracker average cost after partial sells — not a
-  // reconciliation item, institutions reconcile qty/cash and keep cost
-  // in their own books.
+  // Separate from trade/cash actions. Never include in bulk Apply.
   cost_notes?: IbkrReconDiff[];
   ignored?: number; // whitelisted known diffs currently hidden
-  // Fetch-freshness: stale=true means the recon ran against the last
-  // successfully cached statement (IBKR gateway currently unreachable);
-  // unavailable=true means no statement at all — gateway down, no cache.
+  statement_status?: "current" | "earlier" | "fallback" | "invalid_date" | "prior_year";
   stale?: boolean;
   fetched_at?: string | null;
   unavailable?: boolean;
@@ -1206,7 +1204,7 @@ export async function applyIbkrRecon(
 // pinned to both sides' values — reappears if either side moves.
 export async function ignoreIbkrRecon(
   items: { kind: string; ticker: string }[], revision: string,
-): Promise<{ ignored: { kind: string; ticker: string }[] }> {
+): Promise<{ ignored: { kind: string; ticker: string }[]; skipped: IbkrReconApplyResult["skipped"] }> {
   return fetchAPI("/api/portfolio/ibkr-recon/ignore", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

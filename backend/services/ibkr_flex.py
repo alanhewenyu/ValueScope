@@ -236,11 +236,8 @@ def _parse(xml: str) -> dict:
         positions = []
         for p in stmt.findall(".//OpenPosition"):
             try:
-                # IBKR distinguishes two costs: openPrice = trading average
-                # (what TWS shows and the tracker records) vs costBasisPrice =
-                # tax basis (adjusted for corp actions / ROC / wash sales).
-                # Reconcile against the trading average; fall back to tax basis
-                # only if openPrice isn't in the query.
+                # Both fields are statement averages and can be identical.
+                # Neither independently verifies the AVG displayed by TWS.
                 open_px = p.get("openPrice")
                 tax_basis = float(p.get("costBasisPrice") or 0)
                 positions.append({
@@ -374,11 +371,26 @@ def _iso(value):
         return ""
 
 
-def _stale(fetched, stmt):
+def _statement_status(fetched, stmt):
+    """An older IBKR close can be the latest successful pull during Beijing daytime."""
+    if fetched.get("stale") or stmt.get("stale"):
+        return "fallback"
     today = book_day()
     report = _iso(stmt.get("report_date"))
-    return bool(fetched.get("stale") or stmt.get("stale") or report[:4] != str(today.year) or
-                not previous_weekday(today).isoformat() <= report <= today.isoformat())
+    if not report or report > today.isoformat():
+        return "invalid_date"
+    if report[:4] != str(today.year):
+        return "prior_year"
+    return "earlier" if report < previous_weekday(today).isoformat() else "current"
+
+
+def _matches_preview(recon, revision):
+    """Earlier closes require an explicit selection against the exact displayed values."""
+    if not recon or recon["stale"]:
+        return False
+    if revision is None:
+        return recon["statement_status"] == "current"
+    return revision == recon["revision"]
 
 
 def _revision(stmt, rows, cash):
@@ -472,8 +484,8 @@ def _val_matches(a, b) -> bool:
 def _buy_check(stmt, tk, tp, fp, ambiguous, stale):
     """Preview the same fills that Apply will use. Do not infer an average from tax lots."""
     gap = fp["quantity"] - tp["quantity"]
-    buys = [t for t in stmt.get("trades", []) if t["ticker"] == tk
-            and t["quantity"] > 0 and t["price"] > 0]
+    trades = [t for t in stmt.get("trades", []) if t["ticker"] == tk]
+    buys = [t for t in trades if t["quantity"] > 0 and t["price"] > 0]
     covered = sum(t["quantity"] for t in buys)
     detail = {"gap": gap, "covered": covered, "count": len(buys),
               "broker": tp["broker"], "currency": tp["currency"], "cost": tp["cost_price"]}
@@ -484,8 +496,13 @@ def _buy_check(stmt, tk, tp, fp, ambiguous, stale):
     elif tp["currency"] != fp.get("currency") or any(
             t.get("currency") and t["currency"] != tp["currency"] for t in buys):
         detail["block"] = "currency_mismatch"
+    elif len(trades) != len(buys) or not _safe_fills(buys, _iso(stmt["report_date"]), tp["currency"]):
+        detail["block"] = "invalid_fills"
     elif abs(covered - gap) > _QTY_TOL:
         detail["block"] = "no_trade_details"
+    else:
+        spend = sum(t["quantity"] * t["price"] + t.get("fee", 0) for t in buys)
+        detail["new_cost"] = (tp["quantity"] * (tp["cost_price"] or 0) + spend) / fp["quantity"]
     return detail
 
 
@@ -531,8 +548,9 @@ def reconcile(conn, user_id: str = "local", broker_prefix: str = "盈透", *, _s
     if _matching_brokers(conn, user_id, broker_prefix, stmt) is None:
         _reason.set("account_map")
         return None
-    stale = _stale(fetched, stmt)
-    if not stale and _source is None:
+    status = _statement_status(fetched, stmt)
+    stale = status not in ("current", "earlier")
+    if status == "current" and _source is None:
         _sync_cash_transactions(conn, stmt, user_id)
 
     rows = conn.execute(
@@ -561,18 +579,16 @@ def reconcile(conn, user_id: str = "local", broker_prefix: str = "盈透", *, _s
             if fp["quantity"] > tp["quantity"]:
                 diffs[-1]["buy_check"] = _buy_check(stmt, tk, tp, fp,
                     tracker_counts[tk] != 1 or flex_counts[tk] != 1, stale)
-        # Cost is NOT a reconciliation item — Flex carries the tax-lot basis
-        # (FIFO), which permanently diverges from the average-cost figure
-        # TWS displays (and the tracker keeps) after any partial sell or
-        # capital-classified distribution. Institutions reconcile qty/cash/MV
-        # and keep cost in their own books; we do the same and surface the
-        # lot-basis gap as advisory info only. Entry errors still get caught:
-        # a wrong price shows up as a cash diff.
+        # A standalone basis change requires a separate decision, after the
+        # share count matches. Show the exact value the user would be adopting.
         c0, c1 = tp["cost_price"] or 0, fp["cost_price"] or 0
         if abs(c1 - c0) > max(_COST_ABS_TOL, abs(c0) * _COST_REL_TOL):
             cost_notes.append({"kind": "cost", "ticker": tk,
-                               "ibkr": round(c1, 4), "tracker": c0,
-                               "note": "口径差（Flex 税务批次 vs 平均成本）"})
+                               "ibkr": c1, "tracker": c0, "currency": fp["currency"],
+                               "can_confirm_cost": (not stale and c1 > 0 and tp["currency"] == fp["currency"]
+                                                    and tracker_counts[tk] == flex_counts[tk] == 1
+                                                    and abs(fp["quantity"] - tp["quantity"]) <= _QTY_TOL),
+                               "note": "Flex 成本可能与持仓平均成本口径不同"})
     for tk, tp in tracker.items():
         if tk not in flex:
             diffs.append({"kind": "missing_ibkr", "ticker": tk,
@@ -591,12 +607,14 @@ def reconcile(conn, user_id: str = "local", broker_prefix: str = "盈透", *, _s
                           "ibkr": round(amt, 2), "tracker": round(t, 2),
                           "note": f"{ccy} 现金余额不一致（差 {amt - t:+,.2f}）"})
 
-    if not stale:
-        _ensure_ignore_table(conn)
-    ignores = {} if stale else {(r["kind"], r["ticker"]): (r["tracker_val"], r["ibkr_val"])
-               for r in conn.execute(
-                   "SELECT kind, ticker, tracker_val, ibkr_val "
-                   "FROM ibkr_recon_ignores WHERE user_id=?", (user_id,))}
+    # Previewing an earlier report must not create tables or post cash transactions.
+    ignores = {}
+    if not stale and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ibkr_recon_ignores'").fetchone():
+        ignores = {(r["kind"], r["ticker"]): (r["tracker_val"], r["ibkr_val"])
+                   for r in conn.execute(
+                       "SELECT kind, ticker, tracker_val, ibkr_val "
+                       "FROM ibkr_recon_ignores WHERE user_id=?", (user_id,))}
     visible = []
     ignored = 0
     for d in diffs:
@@ -615,6 +633,7 @@ def reconcile(conn, user_id: str = "local", broker_prefix: str = "盈透", *, _s
         "cost_notes": cost_notes,
         "ignored": ignored,
         "stale": stale,
+        "statement_status": status,
         "revision": _revision(stmt, rows, cash_rows),
         "fetched_at": fetched.get("fetched_at"),
     }
@@ -628,8 +647,9 @@ def ignore_diffs(conn, items: list[dict], user_id: str = "local",
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     recon = reconcile(conn, user_id, broker_prefix, _source=fetched) if fetched else None
-    if not recon or recon["stale"] or (revision is not None and revision != recon["revision"]):
-        return {"ignored": [], "skipped": [{**it, "reason": "no_statement"} for it in items]}
+    if not _matches_preview(recon, revision):
+        reason = "stale_diff" if recon and not recon["stale"] else "no_statement"
+        return {"ignored": [], "skipped": [{**it, "reason": reason} for it in items]}
     current = {(d["kind"], d["ticker"]): d for d in recon["diffs"]}
     _ensure_ignore_table(conn)
     done, skipped = [], []
@@ -681,10 +701,9 @@ def scheduled_pull(attempts: int = 3, wait: int = 120) -> bool:
     return False
 
 
-# Every diff kind is auto-appliable when the statement carries enough data;
-# the semantics mirror the blessed manual paths so attribution survives:
+# Trade and cash actions are separate from changes of cost convention.
 #   cash            → sync balance (drift = interest/fees → retained earnings)
-#   cost            → advisory only (see cost_notes); force-appliable via API
+#   cost            → separate single-item confirmation only
 #   missing_tracker → fresh buy: create position, YTD baseline seeds at cost
 #                     (at open the report's basis IS the purchase price)
 #   qty  (increase) → buy more: sync qty, re-average our own cost with the
@@ -696,7 +715,7 @@ def scheduled_pull(attempts: int = 3, wait: int = 120) -> bool:
 # Sells fall back to a skip ("no_trade_details") when the statement's trade
 # executions don't cover the quantity gap — e.g. the sale predates the
 # report window — and then the Trade panel is the way.
-AUTO_APPLY_KINDS = ("cash", "cost", "missing_tracker", "qty", "missing_ibkr")
+AUTO_APPLY_KINDS = ("cash", "missing_tracker", "qty", "missing_ibkr")
 
 _CCY_MARKET = {"HKD": "港股", "JPY": "日股", "CNY": "A股"}
 
@@ -746,8 +765,12 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
             {"kind": it.get("kind"), "ticker": it.get("ticker"), "reason": reason} for it in items]}
     if not stmt:
         return reject("no_statement")
-    if _stale(fetched, stmt):
+    if _statement_status(fetched, stmt) not in ("current", "earlier"):
         return reject("cached_statement")
+    cost_request = any(i.get("kind") == "cost" or "confirmed_cost" in i for i in items)
+    if cost_request and (len(items) != 1 or items[0].get("kind") != "cost"
+                         or not revision or items[0].get("confirmed_cost") is None):
+        return reject("confirm_cost")
     report = _iso(stmt["report_date"])
     fx = {}
     if (any(i.get("kind") == "missing_ibkr" for i in items)
@@ -758,7 +781,7 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     recon = reconcile(conn, user_id, broker_prefix, _source=fetched)
-    if not recon or recon["stale"] or (revision is not None and revision != recon["revision"]):
+    if not _matches_preview(recon, revision):
         return reject("stale_diff")
     brokers = _matching_brokers(conn, user_id, broker_prefix, stmt)
     if brokers is None:
@@ -770,8 +793,9 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
         return reject("newer_activity")
     checks = {d["ticker"]: d["buy_check"] for d in recon["diffs"] if d.get("buy_check")}
     current = {(d["kind"], d["ticker"]) for d in recon["diffs"]}
-    # cost sits in the advisory list, but stays force-appliable via API
-    current |= {(d["kind"], d["ticker"]) for d in recon.get("cost_notes", [])}
+    if cost_request:
+        current |= {("cost", n["ticker"]) for n in recon["cost_notes"]
+                    if n["can_confirm_cost"] and n["ibkr"] == items[0]["confirmed_cost"]}
     flex = {p["ticker"]: p for p in stmt["positions"]}
 
     # A bulk confirmation is one decision. Avoid cash-only commits if a
@@ -787,7 +811,7 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
             skipped.append({**it, "reason": "stale_diff"})
             continue
         seen.add((kind, tk))
-        if kind not in AUTO_APPLY_KINDS:
+        if kind not in AUTO_APPLY_KINDS and not cost_request:
             skipped.append({**it, "reason": "manual_only"})
             continue
         if (kind, tk) not in current:
@@ -804,21 +828,19 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
                 skipped.append({**it, "reason": "invalid_position"})
                 continue
         if kind == "cost":
-            fp = flex.get(tk)
             row = conn.execute(
                 "SELECT broker,currency,quantity FROM positions WHERE ticker=? AND user_id=? "
-                "AND broker LIKE ? AND quantity > 0",
+                "AND broker LIKE ? AND quantity > 0 AND status='open'",
                 (tk, user_id, broker_prefix + "%")).fetchone()
             if (fp is None or row is None or fp["currency"] != row[1]
-                    or abs(fp["quantity"] - row[2]) > _QTY_TOL
-                    or any(i.get("kind") == "qty" and i.get("ticker") == tk for i in items)):
+                    or abs(fp["quantity"] - row[2]) > _QTY_TOL):
                 skipped.append({**it, "reason": "not_found"})
                 continue
             portfolio_daily.record(conn, user_id, row[0], "", "", row[1], 0, None, day=report)
             conn.execute(
                 "UPDATE positions SET cost_price=?, "
                 "updated_at=datetime('now','localtime') "
-                "WHERE ticker=? AND broker=? AND user_id=?",
+                "WHERE ticker=? AND broker=? AND user_id=? AND status='open' AND quantity>0",
                 (fp["cost_price"], tk, row[0], user_id))
             applied.append({"kind": kind, "ticker": tk,
                             "value": fp["cost_price"]})
@@ -899,10 +921,8 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
                     skipped.append({**it, "reason": block})
                     continue
                 else:
-                    buys = [t for t in stmt.get("trades", [])
-                            if t["ticker"] == tk and t["quantity"] > 0 and t["price"] > 0]
-                    spend = sum(t["quantity"] * t["price"] + t.get("fee", 0) for t in buys)
-                    new_cost = (pos_row["quantity"] * (pos_row["cost_price"] or 0) + spend) / target_qty
+                    # Recomputed on the server under the same transaction as the write.
+                    new_cost = check["new_cost"]
                 updated = conn.execute(
                     "UPDATE positions SET quantity=?, cost_price=?, updated_at=datetime('now','localtime') "
                     "WHERE ticker=? AND broker=? AND user_id=? AND quantity=? AND cost_price IS ? AND status='open'",
@@ -914,7 +934,7 @@ def apply_diffs(conn, items: list[dict], user_id: str = "local",
                     portfolio_daily.record(conn, user_id, pos_row["broker"], tk, pos_row["market"],
                                            pos_row["currency"], delta, None, day=report)
                 else:
-                    _record_fills(conn, user_id, pos_row["broker"], tk, pos_row["market"], buys)
+                    _record_fills(conn, user_id, pos_row["broker"], tk, pos_row["market"], trades)
                 applied.append({"kind": kind, "ticker": tk, "value": target_qty})
             elif delta < -_QTY_TOL:
                 # sold — need real fills covering the whole gap

@@ -170,17 +170,23 @@ class TestReconcile:
 
 
 class TestApplyDiffs:
-    def test_apply_cash_and_cost(self, db, monkeypatch):
+    def test_cash_and_cost_require_separate_decisions(self, db, monkeypatch):
         upsert_position(db, "TXN", "TI", "美股", "盈透U1", "USD", 10, 288.101, user_id="u1")
         upsert_cash(db, "盈透U1", "USD", -8993.0, user_id="u1")
         db.commit()
         _stub(monkeypatch, [_pos("TXN", 10, 285.9)], {"USD": -9007.06})
-        res = ibkr_flex.apply_diffs(
-            db, [{"kind": "cost", "ticker": "TXN"}, {"kind": "cash", "ticker": "USD"}], "u1")
-        assert [(d["kind"], d["ticker"]) for d in res["applied"]] == [
-            ("cost", "TXN"), ("cash", "USD")]
+        cost = {"kind": "cost", "ticker": "TXN", "confirmed_cost": 285.9}
+        cash = {"kind": "cash", "ticker": "USD"}
+        rev = ibkr_flex.reconcile(db, "u1")["revision"]
+        res = ibkr_flex.apply_diffs(db, [cost, cash], "u1", revision=rev)
+        assert not res["applied"] and len(res["skipped"]) == 2
+        assert db.execute("SELECT cost_price FROM positions WHERE ticker='TXN'").fetchone()[0] == 288.101
+        assert db.execute("SELECT balance FROM cash_balances WHERE currency='USD'").fetchone()[0] == -8993.0
+        res = ibkr_flex.apply_diffs(db, [cost], "u1", revision=rev)
         assert res["skipped"] == []
         assert db.execute("SELECT cost_price FROM positions WHERE ticker='TXN'").fetchone()[0] == 285.9
+        assert db.execute("SELECT balance FROM cash_balances WHERE currency='USD'").fetchone()[0] == -8993.0
+        assert ibkr_flex.apply_diffs(db, [cash], "u1")["applied"]
         assert db.execute("SELECT balance FROM cash_balances WHERE currency='USD'").fetchone()[0] == -9007.06
         # diffs now clear
         assert ibkr_flex.reconcile(db, "u1")["diffs"] == []
@@ -220,8 +226,10 @@ class TestApplyDiffs:
         upsert_position(db, "NVDA", "Nvidia", "美股", "盈透U1", "USD", 160, 102.661, user_id="u1")
         db.commit()
         _stub(monkeypatch, [_pos("NVDA", 160, 102.661)], {})
+        rev = ibkr_flex.reconcile(db, "u1")["revision"]
         res = ibkr_flex.apply_diffs(
-            db, [{"kind": "cost", "ticker": "NVDA"}], "u1")  # not in current diffs
+            db, [{"kind": "cost", "ticker": "NVDA", "confirmed_cost": 102.661}],
+            "u1", revision=rev)  # not in current diffs
         assert res["applied"] == []
         assert {s["reason"] for s in res["skipped"]} == {"stale_diff"}
 

@@ -4,7 +4,7 @@ import { useState } from "react";
 import { applyIbkrRecon, clearIbkrReconIgnores, getIbkrRecon, ignoreIbkrRecon,
   type IbkrRecon, type IbkrReconDiff, type ReconItem } from "@/lib/api";
 
-const RECON_AUTO_KINDS = ["cash", "cost", "missing_tracker", "qty", "missing_ibkr"];
+const RECON_AUTO_KINDS = ["cash", "missing_tracker", "qty", "missing_ibkr"];
 
 const reconBtnLabel = (kind: string, zh: boolean) =>
   kind === "missing_tracker" ? (zh ? "建仓入账" : "Add position")
@@ -20,6 +20,7 @@ function reconReason(code: string, zh: boolean) {
     missing_fx: ["汇率不可用，未入账。", "Missing FX. No sale posted."],
     no_trade_details: ["有效成交股数与持仓差额不符，请核对成交日期和报表范围。", "Fill quantities do not match the change. Check trade dates and the statement period."],
     stale_diff: ["差异已变化，请刷新核对。", "The difference changed. Refresh and review."],
+    confirm_cost: ["请单独核对这笔持仓成本。", "Review this position's cost separately."],
     no_statement: ["未取得对应报表，请刷新后核对账户。", "Statement unavailable. Refresh and check the account."],
     multiple_trade_years: ["成交跨年，请按年度分开核对。", "Review fills by year."],
     not_found: ["未找到对应记录。", "Matching record not found."],
@@ -42,7 +43,7 @@ function BuyReview({ d, recon, zh, busy, apply }: {
   const before = d.tracker, after = d.ibkr;
   const average = Number(input.trim());
   const valid = /^\d+(?:\.\d+)?$/.test(input.trim()) && average > 0 && Number.isFinite(average);
-  const allow = b.block === "no_trade_details" && !recon.stale && recon.account && recon.account !== "?" && recon.report_date;
+  const allow = b.block === "no_trade_details" && !recon.stale && recon.revision && recon.account && recon.account !== "?" && recon.report_date;
   const submit = async () => {
     if (!valid || !allow || busy) return;
     const details = d.ticker + " · " + b.broker + " · " + recon.report_date + "\n" +
@@ -57,6 +58,9 @@ function BuyReview({ d, recon, zh, busy, apply }: {
   };
   return <div className="basis-full my-1 text-xs leading-5">
     <span className="font-mono">{zh ? "新增股数 " : "Increase "}{b.gap} · {zh ? "报表有效买入 " : "Buy fills "}{b.covered}</span>
+    {b.new_cost != null && <span className="ml-2 font-mono">
+      {zh ? "含手续费均价" : "Avg incl. fees"} {b.currency} {b.cost} → {Number(b.new_cost.toFixed(6))}
+    </span>}
     {b.block && <span className="ml-2">{reconReason(b.block, zh)}</span>}
     {allow && !editing && <button type="button" className="ml-2 underline" disabled={busy} onClick={() => setEditing(true)}>
       {zh ? "核对加仓后均价" : "Review average"}</button>}
@@ -81,7 +85,7 @@ export function IbkrReconBanner({ recon, locale, onApplied }: {
   onApplied: (next: Partial<IbkrRecon> | null) => void;
 }) {
   const zh = locale === "zh";
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => !!recon.diffs?.length);
   const [busy, setBusy] = useState<string | null>(null); // "kind:ticker" or "all"
   const [applyError, setApplyError] = useState<string | null>(null);
   const ignoredCount = recon.ignored || 0;
@@ -137,41 +141,12 @@ export function IbkrReconBanner({ recon, locale, onApplied }: {
     </div>;
   }
   const readOnly = recon.stale || !recon.revision;
-  const staleNote = readOnly ? (zh ? "，备用或日期异常，仅供核对" : ", stale or unverified, review only") : "";
+  const reason = recon.statement_status === "fallback" ? (zh ? "备用报表" : "backup statement")
+    : recon.statement_status === "prior_year" ? (zh ? "往年报表" : "prior year")
+    : recon.statement_status === "invalid_date" ? (zh ? "报表日期异常" : "invalid statement date")
+    : (zh ? "报表未验证" : "unverified statement");
+  const staleNote = readOnly ? (zh ? `，${reason}，仅供核对` : `, ${reason}, review only`) : "";
   if (!recon.diffs) return null;
-  if (recon.diffs.length === 0) {
-    // reconciled — quiet line; cost-basis convention gaps expandable
-    return (
-      <div className="mb-3 px-4 py-1.5 text-xs text-gray-400">
-        <div className="flex items-center gap-2">
-          <span>✓</span>
-          <span>
-            {zh
-              ? `${readOnly ? "盈透只读核对" : "盈透对账一致"}（报表日 ${recon.report_date}${staleNote}${ignoredCount ? `，${ignoredCount} 项已忽略` : ""}${costNotes.length ? `，${costNotes.length} 项成本口径差异仅供参考` : ""}）`
-              : `${readOnly ? "IBKR review" : "IBKR reconciled"} (${recon.report_date}${staleNote}${ignoredCount ? `, ${ignoredCount} ignored` : ""}${costNotes.length ? `, ${costNotes.length} cost-basis notes` : ""})`}
-          </span>
-          {costNotes.length > 0 && (
-            <button onClick={() => setOpen(!open)} className="underline hover:text-gray-600">{open ? (zh ? "收起" : "hide") : (zh ? "查看" : "view")}</button>
-          )}
-          {ignoredCount > 0 && (
-            <button disabled={readOnly} onClick={clearAndRefresh} className="underline hover:text-gray-600">{zh ? "恢复已忽略项" : "unhide ignored"}</button>
-          )}
-        </div>
-        {open && costNotes.length > 0 && (
-          <div className="mt-1 pl-6 space-y-0.5 font-mono">
-            {costNotes.map((d, i) => (
-              <div key={i}>{d.ticker}: tracker {d.tracker} vs Flex批次 {d.ibkr}</div>
-            ))}
-            <div className="font-sans text-[10px] text-gray-400">
-              {zh
-                ? "Flex 报的是税务批次成本（FIFO），部分卖出/资本性分红后与 TWS 平均成本永久分叉——不是数据错误，无需处理。"
-                : "Flex carries tax-lot (FIFO) basis, which diverges from TWS average cost after partial sells — informational, no action needed."}
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
   const autoDiffs = readOnly ? [] : recon.diffs.filter((d) => !d.buy_check?.block && RECON_AUTO_KINDS.includes(d.kind));
 
   const refresh = async () => {
@@ -195,21 +170,76 @@ export function IbkrReconBanner({ recon, locale, onApplied }: {
   const ignore = async (items: { kind: string; ticker: string }[], busyKey: string) => {
     setBusy(busyKey); setApplyError(null);
     try {
-      await ignoreIbkrRecon(items, recon.revision);
+      const res = await ignoreIbkrRecon(items, recon.revision);
+      if (res.skipped?.length) {
+        setApplyError(res.skipped.map(s => s.ticker + " · " + reconReason(s.reason, zh)).join(" / "));
+      }
       await refresh();
     } catch (e: unknown) {
       setApplyError(e instanceof Error ? e.message : zh ? "忽略失败" : "Ignore failed");
     } finally { setBusy(null); }
   };
 
+  const notes = costNotes.length > 0 && (
+    <div className="py-1 space-y-1 text-gray-600 dark:text-gray-300">
+      <div className="text-xs">
+        {zh ? "Flex 报表成本可能与 TWS 均价不同。成本差异不参与一键应用。" :
+          "Flex cost may differ from TWS average price. Apply all excludes cost-basis notes."}
+      </div>
+      {costNotes.map(d => (
+        <div key={d.ticker} className="flex flex-wrap items-center gap-x-2">
+          <span className="font-mono">{d.ticker} · {d.currency} · Tracker {d.tracker} · Flex {d.ibkr}</span>
+          {!readOnly && d.can_confirm_cost && (
+            <button type="button" disabled={busy !== null} className="underline disabled:opacity-50"
+              onClick={() => {
+                if (d.ibkr == null || busy !== null) return;
+                const title = `${d.ticker} · ${recon.report_date} · ${d.currency} ${d.tracker} → ${d.ibkr}`;
+                const question = zh
+                  ? "确认用 Flex 每股成本替换该持仓均价？这会影响浮盈和未来卖出盈亏。股数和现金不变。"
+                  : "Replace this position’s average cost with the Flex price? This affects unrealized and future realized P&L. Shares and cash stay unchanged.";
+                if (confirm(title + "\n" + question)) {
+                  void apply([{kind: "cost", ticker: d.ticker, confirmed_cost: d.ibkr}], "cost:" + d.ticker);
+                }
+              }}>
+              {zh ? "核对成本" : "Review cost"}
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+
+  if (recon.diffs.length === 0) {
+    // reconciled — quiet line; cost-basis convention gaps expandable
+    return (
+      <div className="mb-3 px-4 py-1.5 text-xs text-gray-400">
+        <div className="flex items-center gap-2">
+          <span>✓</span>
+          <span>
+            {zh
+              ? `${readOnly ? "盈透只读核对" : "盈透对账一致"}（报表日 ${recon.report_date}${staleNote}${ignoredCount ? `，${ignoredCount} 项已忽略` : ""}${costNotes.length ? `，${costNotes.length} 项成本口径差异` : ""}）`
+              : `${readOnly ? "IBKR review" : "IBKR reconciled"} (${recon.report_date}${staleNote}${ignoredCount ? `, ${ignoredCount} ignored` : ""}${costNotes.length ? `, ${costNotes.length} cost-basis notes` : ""})`}
+          </span>
+          {costNotes.length > 0 && (
+            <button onClick={() => setOpen(!open)} className="underline hover:text-gray-600">{open ? (zh ? "收起" : "hide") : (zh ? "查看" : "view")}</button>
+          )}
+          {ignoredCount > 0 && (
+            <button disabled={readOnly} onClick={clearAndRefresh} className="underline hover:text-gray-600">{zh ? "恢复已忽略项" : "unhide ignored"}</button>
+          )}
+        </div>
+        {open && <div className="mt-1 pl-6">{notes}</div>}
+        {applyError && <div role="status" className="pt-1 text-red-600">{applyError}</div>}
+      </div>
+    );
+  }
   return (
     <div className="mb-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 px-4 py-2 text-sm">
       <button onClick={() => setOpen(!open)} className="w-full text-left flex items-center gap-2">
         <span>🔄</span>
         <span className="text-amber-800 dark:text-amber-300 font-medium">
           {zh
-            ? `盈透对账：${recon.diffs.length} 项差异待确认（报表日 ${recon.report_date}${staleNote}）`
-            : `IBKR recon: ${recon.diffs.length} difference(s), statement ${recon.report_date}${staleNote}`}
+            ? `盈透对账 · ${recon.diffs.length} 项差异待确认（报表日 ${recon.report_date}${staleNote}）`
+            : `IBKR recon · ${recon.diffs.length} difference(s), statement ${recon.report_date}${staleNote}`}
         </span>
         <span className="ml-auto text-amber-600 dark:text-amber-400 text-xs">{open ? (zh ? "收起 ▲" : "Hide ▲") : (zh ? "查看 ▼" : "View ▼")}</span>
       </button>
@@ -239,18 +269,11 @@ export function IbkrReconBanner({ recon, locale, onApplied }: {
               >
                 {busy === `ig:${d.kind}:${d.ticker}` ? "…" : zh ? "忽略" : "Ignore"}
               </button>
-              {!readOnly && d.buy_check && <BuyReview key={[d.ticker, d.tracker, d.ibkr, d.buy_check.cost, recon.report_date, recon.account].join("|")}
+              {d.buy_check && <BuyReview key={[d.ticker, d.tracker, d.ibkr, d.buy_check.cost, recon.report_date, recon.account].join("|")}
                 d={d} recon={recon} zh={zh} busy={busy !== null} apply={apply} />}
             </div>
           ))}
-          {costNotes.length > 0 && (
-            <div className="pt-1 text-gray-400 space-y-0.5">
-              <div className="text-[10px] uppercase">{zh ? "成本口径参考（不需处理）" : "Cost-basis notes (no action)"}</div>
-              {costNotes.map((d, i) => (
-                <div key={i} className="font-mono">{d.ticker}: tracker {d.tracker} vs Flex批次 {d.ibkr}</div>
-              ))}
-            </div>
-          )}
+          {notes}
           {applyError && (
             <div className="pt-1 text-red-600 dark:text-red-400">{applyError}</div>
           )}
