@@ -2,6 +2,7 @@
 import sqlite3
 from backend.services import portfolio_daily, portfolio_marks
 from backend.services.portfolio_calendar import opening_day, priced_on
+from backend.services.portfolio_annual import annual_records, idle_opening
 from backend.services.portfolio_db import get_ytd_baselines, compute_capital
 from backend.services.portfolio_fx import required_rate
 from backend.services.ytd_calc import held_ytd
@@ -13,6 +14,7 @@ def build_holdings(conn, user_id, today, positions, fills, quotes, fx, industry_
         return [dict(r) for r in conn.execute(sql, params)]
 
     current_year = today.year
+    opening = None if fills else idle_opening(conn, user_id, today, positions)
     ytd_baselines = get_ytd_baselines(conn, current_year, user_id=user_id)
     # Per-broker cost convention. 'average' brokers (e.g. Interactive Brokers)
     # keep the true weighted-average cost on a partial sell — realized P&L is
@@ -63,7 +65,12 @@ def build_holdings(conn, user_id, today, positions, fills, quotes, fx, industry_
         currency = pos['currency']
         rate = required_rate(fx, currency)
 
-        mark = portfolio_marks.mark(pos, quotes)
+        if opening:
+            mark = dict(price=opening.prices[ticker, pos["broker"]], price_date=opening.day,
+                        price_stale=False, price_source="year_open", price_session="closed",
+                        price_delay_min=0)
+        else:
+            mark = portfolio_marks.mark(pos, quotes)
         price_stale = mark["price_stale"]
         price = mark["price"] if mark["price"] is not None else cost
 
@@ -77,10 +84,10 @@ def build_holdings(conn, user_id, today, positions, fills, quotes, fx, industry_
         trades = fills.pop((ticker, pos["broker"]), [])
         created = (pos.get("created_at") or "")[:10] == today.isoformat()
         daily_pnl = daily_pnl_pct = daily_pnl_cny = daily_base = None
-        previous = portfolio_marks.reference(ticker, pos["market"], today)
+        previous = price if opening else portfolio_marks.reference(ticker, pos["market"], today)
         if not price_stale and (previous or trades or pos["market"] not in ("美股", "US")):
             daily_pnl, daily_base = portfolio_daily.attribution(
-                qty, price, previous, trades, currency, cost if created else None)
+                qty, price, previous, trades, currency, cost if created and not opening else None)
             if daily_pnl is not None:
                 daily_pnl_cny = daily_pnl * rate
                 if daily_base > 0:
@@ -325,64 +332,34 @@ def build_holdings(conn, user_id, today, positions, fills, quotes, fx, industry_
         # units — add them back or a withdrawal reads as a loss
         _flows = sum(a for _i, a in pending_flows(conn, user_id, upto_date=today.isoformat()))
         unit_nav_est = (net_assets - _flows) / _units
-    # YTD money-weighted return (Modified Dietz): P&L over time-weighted
-    # invested capital — the professional "how much did MY money earn"
-    # counterpart to the hero's TWR. Denominator = year-start NAV + each
-    # flow weighted by its remaining fraction of the period.
-    ytd_mwr = None
-    ytd_mwr_start = None
-    import datetime as _dt
-    start = opening_day(current_year).isoformat()
-    _r0 = conn.execute(
-        "SELECT date, net_assets, COALESCE(priced_on,date(date,'-1 day')) AS pricing "
-        "FROM daily_snapshots WHERE user_id=? AND net_assets IS NOT NULL AND units>0 "
-        "AND COALESCE(priced_on,date(date,'-1 day')) BETWEEN ? AND ? ORDER BY date LIMIT 1",
-        (user_id, start, today.isoformat())).fetchone()
-    prior = conn.execute("SELECT 1 FROM daily_snapshots WHERE user_id=? AND COALESCE(priced_on,date(date,'-1 day'))<? AND units>0 LIMIT 1",
-                         (user_id, start)).fetchone()
-    gap = bool(prior and (not _r0 or _r0[2] != start))
-    net_pnl = None
-    if _r0 and _r0[1] and not gap:
-        _d0 = _dt.date.fromisoformat(_r0[2])
-        _nav0 = _r0[1]
-        _today = today
-        _total = max((_today - _d0).days, 1)
-        # A late/backdated flow belongs to the first roll that actually
-        # included it. Capture dates, not local timestamp strings, decide.
-        _flows = conn.execute(
-            "SELECT deposit_date, amount_cny FROM deposit_history WHERE user_id=? "
-            "AND deposit_date!='' AND deposit_date<=? AND (unitized_on IS NULL OR unitized_on>?)",
-            (user_id, today.isoformat(), _r0[0])).fetchall()
-        _fsum = sum(f[1] for f in _flows)
-        _wsum = 0.0
-        for _fd, _amt in _flows:
-            try:
-                _w = max(0.0, min(1.0, (_today - _dt.date.fromisoformat(_fd)).days / _total))
-            except ValueError:
-                _w = 0.5
-            _wsum += _amt * _w
-        net_pnl = net_assets - _nav0 - _fsum
-        _denom = _nav0 + _wsum
-        if _denom > 0:
-            ytd_mwr = net_pnl / _denom * 100
-            ytd_mwr_start = _r0[2]
     quality = portfolio_marks.quality(holdings, fx)
     if quality["stale_price_count"]:
-        # Do not describe a cost-price substitute as a live portfolio return.
-        net_pnl = ytd_mwr = unit_nav_est = None
+        unit_nav_est = None
+    # Keep balances and risk at current FX. Performance has no new observation
+    # during the opening holiday, including after late prior-year cash updates.
+    performance_assets = None if quality["stale_price_count"] else net_assets
+    if opening:
+        performance_assets, unit_nav_est = opening.assets, opening.nav
+    records = annual_records(conn, user_id, today, performance_assets, unit_nav_est)
+    current = records[0]
+    if opening:
+        current["opening_only"] = True
+        current["end"] = opening.day
+    start = opening_day(current_year).isoformat()
     summary = {
         "report_year": current_year, "has_records": True,
-        "year_open_date": start if _r0 and _r0[2] == start else None,
-        "year_gap": gap, **quality,
+        "annual_records": records,
+        "year_open_date": start if current["dietz_start"] == start else None,
+        "year_gap": current["year_gap"], **quality,
         "ytd_missing": missing,
-        "ytd_net_pnl": round(net_pnl, 2) if net_pnl is not None else None,
+        "ytd_net_pnl": current["net_pnl"],
         "unit_nav_priced_on": priced_on(_r[2], _r[3]) if _r else None,
         "unit_nav": round(unit_nav, 4) if unit_nav else None,
         "unit_nav_date": unit_nav_date,
         "unit_nav_est": round(unit_nav_est, 4) if unit_nav_est else None,
-        "ytd_mwr": round(ytd_mwr, 2) if ytd_mwr is not None else None,
-        "ytd_mwr_start": ytd_mwr_start,
-        "ytd_mwr_capture": _r0[0] if _r0 and ytd_mwr_start else None,
+        "ytd_mwr": current["dietz"],
+        "ytd_mwr_start": current["dietz_start"] if current["dietz"] is not None else None,
+        "ytd_mwr_capture": current["dietz_capture"] if current["dietz"] is not None else None,
         "equity_cny": round(total_equity_cny, 2),
         "cash_cny": round(cash_cny, 2),
         "leverage_cny": round(leverage_cny, 2),

@@ -883,7 +883,23 @@ export interface ValuationStatus {
   stale_price_count?: number;
 }
 
+export interface AnnualRecord {
+  opening_only?: boolean;
+  year: number;
+  status: "closed" | "live" | "missing_open" | "missing_close" | "unavailable";
+  start: string | null;
+  end: string;
+  dietz_start: string | null;
+  opening_nav: number | null;
+  closing_nav: number | null;
+  net_assets: number | null;
+  twr: number | null;
+  net_pnl: number | null;
+  dietz: number | null;
+}
+
 export interface PortfolioSummary extends ValuationStatus {
+  annual_records?: AnnualRecord[];
   report_year?: number;
   year_open_date?: string | null;
   unit_nav_priced_on?: string | null;

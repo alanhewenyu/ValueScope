@@ -1,19 +1,21 @@
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
-import { bookDate, openingDate, dailyMoments, snapshotPoints } from "@/lib/portfolio-comparison";
+import { annualChartWindow, bookDate, openingDate, dailyMoments, snapshotPoints } from "@/lib/portfolio-comparison";
 import { type PortfolioHistory } from "@/lib/portfolio-history";
 import { formatNumber } from "@/lib/format";
-import { type Snapshot, type NavHistoryPoint } from "@/lib/api";
+import { type AnnualRecord, type Snapshot, type NavHistoryPoint } from "@/lib/api";
 import { pnlColor, pnlSign, SectionTitle } from "./PortfolioUI";
 import { PerformanceChart } from "./PerformanceChart";
+import { AnnualPerformance } from "./AnnualPerformance";
 
 // ══════════════════════════════════════════
 // Performance & Risk Analytics
 // ══════════════════════════════════════════
 
-export function PerformanceSection({ locale, history, liveUnitNav, liveNetAssets, liveCapital }: {
+export function PerformanceSection({ locale, history, liveUnitNav, liveNetAssets, liveCapital, records = [] }: {
   locale: string; history: PortfolioHistory;
+  records?: AnnualRecord[];
   /** Intraday unit-NAV estimate + live net assets from the summary payload.
       When today has no official snapshot yet, the performance chart gets a
       synthetic "today" point (盘中估值) — replaced by the real snapshot at
@@ -23,6 +25,8 @@ export function PerformanceSection({ locale, history, liveUnitNav, liveNetAssets
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
   const [navHistory, setNavHistory] = useState<NavHistoryPoint[]>([]);
   const [loading, setLoading] = useState(true);
+  const [range, setRange] = useState("YTD");
+  const selected = range === "YTD" ? records[0] : records.find(row => String(row.year) === range);
 
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -68,8 +72,8 @@ export function PerformanceSection({ locale, history, liveUnitNav, liveNetAssets
        : (lastSnap.capital && lastSnap.capital > 0 && lastSnap.net_assets != null
           ? lastSnap.net_assets / lastSnap.capital : null))
     : null;
-  const hasLive = !!(liveUnitNav && liveNetAssets && lastSnap && today > lastSnap.date
-    && lastSnapVal != null && (Math.abs(liveUnitNav - lastSnapVal) >= 0.0001 || liveCapital !== lastSnap.capital));
+  const hasLive = !!(liveUnitNav && liveNetAssets && lastSnap && today > lastSnap.date && lastSnapVal != null
+    && (selected?.status === "live" || Math.abs(liveUnitNav - lastSnapVal) >= 0.0001 || liveCapital !== lastSnap.capital));
   const chartSnapshots = hasLive
     ? [...snapshots,
        { ...lastSnap, date: today, unit_nav: liveUnitNav!, net_assets: liveNetAssets!, capital: liveCapital }]
@@ -89,6 +93,10 @@ export function PerformanceSection({ locale, history, liveUnitNav, liveNetAssets
         }];
       })()
     : navSorted;
+
+  const chart = selected && (selected.status === "live" || selected.status === "closed")
+    ? annualChartWindow(selected, chartSnapshots, chartNav, hasLive)
+    : { snapshots: chartSnapshots, navHistory: chartNav, liveLast: hasLive };
 
   // Flow-adjusted return index: TWR unit NAV after T0, NAV/Capital ratio
   // before — the same splice as MonthlyHeatmap. Raw net_assets would count
@@ -164,8 +172,10 @@ export function PerformanceSection({ locale, history, liveUnitNav, liveNetAssets
 
   return (
     <>
-      {/* Performance Chart (NAV + Capital) */}
-      {navSorted.length > 2 && <PerformanceChart history={history} navHistory={chartNav} snapshots={chartSnapshots} locale={locale} liveLast={hasLive} />}
+      <AnnualPerformance records={records} locale={locale} selected={selected?.year}
+        onSelect={year => setRange(year === records[0]?.year ? "YTD" : String(year))} />
+      <PerformanceChart history={history} {...chart} locale={locale} range={range} setRange={setRange}
+        annual={selected?.status === "closed" || selected?.status === "live" ? selected : undefined} />
       <MonthlyHeatmap snapshots={snapshots} navHistory={navHistory} locale={locale} />
 
       {/* Risk Analytics */}

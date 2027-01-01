@@ -380,6 +380,10 @@ def _statement_status(fetched, stmt):
     if not report or report > today.isoformat():
         return "invalid_date"
     if report[:4] != str(today.year):
+        # A fresh Flex pull can span the New Year holiday. Require a matching
+        # preview revision even for Dec 31 and never auto-post on preview.
+        if (today - date.fromisoformat(report)).days <= 7:
+            return "earlier"
         return "prior_year"
     return "earlier" if report < previous_weekday(today).isoformat() else "current"
 

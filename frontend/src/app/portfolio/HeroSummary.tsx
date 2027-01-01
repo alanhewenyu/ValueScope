@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { bookDate, openingDate, benchmarkWindow, benchmarkSeries, dateAxis, onOrBefore, usableCloses, expectedClose, snapshotPoints } from "@/lib/portfolio-comparison";
+import { bookDate, openingDate, benchmarkWindow, heroPlot, dateAxis, onOrBefore, usableCloses, expectedClose, snapshotPoints, heroWindow } from "@/lib/portfolio-comparison";
 import { type PortfolioHistory } from "@/lib/portfolio-history";
 import { type FxImpact, type BenchmarkResponse } from "@/lib/api";
 import { pnlColor } from "./PortfolioUI";
@@ -21,26 +21,27 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
   const [benchLoaded, setBenchLoaded] = useState(false);
   const [historyError, setHistoryError] = useState(false);
   const heroSvgRef = React.useRef<SVGSVGElement>(null);
-  const requestedRevision = `${unitNavDate ?? ""}|${unitNav ?? ""}|${pricedDate ?? ""}`;
+  const today = bookDate();
+  const requestedRevision = `${unitNavDate ?? ""}|${unitNav ?? ""}|${pricedDate ?? ""}|${partial}|${unitNavEst ?? ""}`;
 
   useEffect(() => {
     const ac = new AbortController();
     const revision = requestedRevision;
     const loadComparison = async () => {
-      const ytdStart = openingDate(year);
       const snaps = await history.recent();
       if (ac.signal.aborted) return;
-      const pts = snapshotPoints(snaps).filter(p => p.date >= ytdStart);
+      const points = snapshotPoints(snaps);
+      const pts = heroWindow(points, year, today, unitNavEst, partial).official;
+      setSnapshots(points);
+      setHistoryError(false);
+      setBenchLoaded(false);
+      setBenchData(null);
+      setComparisonRevision("");
       const nextBenchData = pts.length >= 2
         ? await history.benchmarks(pts[0].date, pricedDate ?? pts[pts.length - 1].date).catch(() => null)
         : null;
       if (ac.signal.aborted) return;
 
-      // Commit the portfolio and benchmark series together.  Updating them
-      // separately can briefly pair a new NAV snapshot with the previous
-      // benchmark comparison and show a stale beating/trailing figure.
-      setHistoryError(false);
-      setSnapshots(pts);
       setBenchData(nextBenchData);
       setBenchLoaded(true);
       setComparisonRevision(revision);
@@ -55,20 +56,27 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
       if (!ac.signal.aborted) setFxImpact(r.fx_pp != null ? r as FxImpact : null);
     }).catch(() => { if (!ac.signal.aborted) setFxImpact(null); });
     return () => ac.abort();
-  }, [year, requestedRevision, pricedDate, history]);
+  }, [year, requestedRevision, pricedDate, history, today, unitNavEst, partial]);
 
-  if (historyError) return <p role="status" className="mb-3 text-sm text-amber-700">{zh ? "净值快照加载失败，请检查本机后端。" : "Could not load NAV snapshots. Check the local backend."}</p>;
-  if (!snapshots.length) return benchLoaded ? <p className="mb-3 text-sm text-gray-500">{zh ? "本期暂无有效净值快照。" : "No valid NAV snapshots for this period."}</p> : null;
-  const official = snapshots;
+  const windowData = heroWindow(snapshots, year, today, unitNavEst, partial);
+  const { official, estimate, livePoint: liveEst } = windowData;
+  if (historyError || !official.length) return (
+    <div role="status" className="mb-3 text-sm text-gray-500">
+      {unitNav != null && <span>{zh ? "单位净值" : "Unit NAV"} {unitNav.toFixed(4)} · {pricedDate} </span>}
+      {estimate != null && <span>{zh ? "实时估算" : "Live est."} {estimate.toFixed(4)} </span>}
+      {historyError ? (zh ? "净值快照加载失败，请检查本机后端。" : "Could not load NAV snapshots. Check the local backend.")
+        : benchLoaded && (zh ? "本期暂无有效净值快照。" : "No valid NAV snapshots for this period.")}
+    </div>
+  );
   const lastOfficial = official[official.length - 1];
   const officialNav = unitNav ?? lastOfficial.val;
-  const today = bookDate();
-  const liveEst = unitNavEst != null && unitNavEst > 0 && today > lastOfficial.date
-    && Math.abs(unitNavEst - officialNav) >= 0.0001 ? unitNavEst : null;
-  const series = liveEst != null ? [...official, { date: today, val: liveEst }] : official;
+  const benchRaw = usableCloses(comparisonRevision === requestedRevision ? benchData?.series[benchName] || [] : []);
+  const { series, pv, bench, bv } = heroPlot(windowData, today, benchRaw);
+  const base = official[0];
   if (series.length < 2) return series.length === 1 ? (
     <div className="mb-3 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-sm">
       <b>{year} · {partial ? (zh ? "首条可用净值" : "First available NAV") : (zh ? "期初净值" : "Opening NAV")} {series[0].val.toFixed(4)}</b>
+      {estimate != null && <span> · {zh ? "实时估算" : "Live est."} {estimate.toFixed(4)}</span>}
       <div className="text-xs text-gray-500 mt-1">{series[0].date} · {zh ? "等待下一期净值，暂不比较收益" : "Waiting for the next valuation"}</div>
     </div>
   ) : null;
@@ -76,19 +84,12 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
   const benchLabels: Record<string, string> = zh
     ? { "CSI 300": "沪深300", "S&P 500": "标普500", "Nasdaq 100": "纳指100", "Hang Seng": "恒生" }
     : { "CSI 300": "CSI 300", "S&P 500": "S&P 500", "Nasdaq 100": "NDX 100", "Hang Seng": "HSI" };
-  const benchRaw = usableCloses(benchData?.series[benchName] || []);
-  const bench = benchmarkSeries(benchRaw, series[0].date, series[series.length - 1].date);
-
-  const portRet = (series[series.length - 1].val / series[0].val - 1) * 100;
+  const portRet = ((liveEst ?? lastOfficial.val) / base.val - 1) * 100;
   const comparison = benchmarkWindow(official, benchRaw);
   const diff = comparison?.diff ?? null;
   const benchEndDate = benchRaw[benchRaw.length - 1]?.date;
   const comparisonEnd = comparison?.date;
 
-  // Indexed to 100 for the mini chart
-  const norm = (pts: { val: number }[]) => pts.map((p) => (p.val / pts[0].val) * 100);
-  const pv = norm(series);
-  const bv = bench.length >= 2 ? norm(bench) : [];
   const all = [...pv, ...bv];
   const _lo = Math.min(...all), _hi = Math.max(...all);
   const _pad = (_hi - _lo) * 0.08 || 1;
@@ -101,7 +102,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
   const Y = (v: number) => H - PAD - ((v - yMin) / yr) * (H - 2 * PAD);
   // Sparse series (short YTD window) render as smooth beziers instead of
   // jagged segments; crosshair anchors to data points so it's unaffected
-  const smooth = series.length < 40;
+  const smooth = series.length >= 4 && series.length < 40;
   const segPath = (pts: { date: string }[], vals: number[]) => {
     if (!pts.length) return "";
     let d = `M${Xd(pts[0].date).toFixed(1)},${Y(vals[0]).toFixed(1)}`;
@@ -129,7 +130,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
 
   // The server counts only missing sessions through the official NAV date.
   const delay = comparisonRevision === requestedRevision ? benchData?.delays[benchName] : undefined;
-  const benchUnavailable = benchLoaded && comparison == null;
+  const benchUnavailable = benchLoaded && official.length >= 2 && comparison == null;
 
   return (
     <div onClick={onGoPerformance}
@@ -138,7 +139,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
       <div className="flex flex-col sm:justify-between gap-2 sm:gap-0">
         <div>
           <div className="text-[11px] text-gray-500">
-            {partial && (zh ? "非完整年度 · " : "Partial period · ")}{zh ? `${year} · 净值收益 TWR（自 ${series[0].date}）` : `${year} TWR · since ${series[0].date}`}
+            {zh ? `${year} · 净值收益 TWR（自 ${base.date}）` : `${year} TWR · since ${base.date}`}
           </div>
           <div className={`text-2xl sm:text-3xl font-semibold leading-tight ${pnlColor(portRet)}`}>
             {portRet >= 0 ? "+" : ""}{portRet.toFixed(1)}%
@@ -155,8 +156,8 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
           {diff != null && comparisonRevision === requestedRevision && (
             <div className="text-xs text-gray-500 dark:text-gray-400 mt-0.5"
               title={zh
-                ? `组合及基准均以人民币计算，自 ${series[0].date} 至 ${comparisonEnd} 收盘`
-                : `Portfolio and benchmark in CNY, from ${series[0].date} through the ${comparisonEnd} close`}>
+                ? `组合及基准均以人民币计算，自 ${base.date} 至 ${comparisonEnd} 收盘`
+                : `Portfolio and benchmark in CNY, from ${base.date} through the ${comparisonEnd} close`}>
               {zh
                 ? `${diff >= 0 ? "跑赢" : "跑输"}${benchLabels[benchName]} ${Math.abs(diff).toFixed(1)}pp（同窗口·¥口径·截至${comparisonEnd?.slice(5)}收）`
                 : `${diff >= 0 ? "beating" : "trailing"} ${benchLabels[benchName]} by ${Math.abs(diff).toFixed(1)}pp (same window to ${comparisonEnd?.slice(5)} close, CNY)`}
@@ -191,10 +192,10 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
             </span>
             <span className="font-mono">{officialNav.toFixed(4)}</span>
           </div>
-          {liveEst != null && (
+          {estimate != null && (
             <div className="flex gap-1.5 sm:gap-0 sm:justify-between text-[11px] text-gray-500 dark:text-gray-400">
               <span>{zh ? "实时估算" : "Live est."}</span>
-              <span className={`font-mono ${pnlColor(liveEst - officialNav)}`}>{liveEst.toFixed(4)}</span>
+              <span className={`font-mono ${pnlColor(estimate - officialNav)}`}>{estimate.toFixed(4)}</span>
             </div>
           )}
           {ytdMwr != null && (
@@ -216,7 +217,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
         </div>
       </div>
       <div className="min-w-0">
-      <div className="flex items-center justify-end gap-2 mb-1" onClick={(e) => e.stopPropagation()}>
+      <div className="flex flex-wrap items-center justify-end gap-2 mb-1" onClick={(e) => e.stopPropagation()}>
         {Object.keys(benchLabels).map((name) => (
           <button key={name}
             onClick={() => { setBenchName(name); try { localStorage.setItem("vs_hero_bench", name); } catch {} }}
@@ -242,6 +243,7 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
         <path d={areaPath} fill="url(#heroFill)" />
         {bv.length >= 2 && <path d={segPath(bench, bv)} fill="none" stroke="#9ca3af" strokeWidth="1.5" strokeDasharray="4 3" />}
         <path d={line} fill="none" stroke="#3b82f6" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+        {liveEst != null && <circle cx={Xd(today)} cy={Y(pv[pv.length-1])} r="4" fill="white" stroke="#2563eb" strokeWidth="2" />}
         {hoverPt != null && (() => {
           const x = Xd(series[hoverPt].date);
           const bIdx = benchIdxFor(series[hoverPt].date);
@@ -255,15 +257,17 @@ export function HeroSummary({ history, locale, year, partial, pricedDate, onGoPe
         })()}
       </svg>
       {hoverPt != null && (() => {
+        const beforeBase = series[hoverPt].date < base.date;
         const pRet = pv[hoverPt] - 100;
         const bIdx = benchIdxFor(series[hoverPt].date);
         const bRet = bIdx >= 0 ? bv[bIdx] - 100 : null;
         return (
           <div className="flex items-center gap-3 text-[11px] font-mono mt-1">
             <span className="text-gray-400">{series[hoverPt].date}</span>
-            <span className={pnlColor(pRet)}>{zh ? "组合" : "Port"} {pRet >= 0 ? "+" : ""}{pRet.toFixed(1)}%</span>
+            {beforeBase ? <span className="text-gray-500">{zh ? "上年参考" : "Prior year"}</span>
+              : <span className={pnlColor(pRet)}>{zh ? "组合" : "Port"} {pRet >= 0 ? "+" : ""}{pRet.toFixed(1)}%</span>}
             <span className="text-gray-500">{zh ? "净值" : "NAV"} {series[hoverPt].val.toFixed(4)}</span>
-            {bRet != null && <span className="text-gray-400">{benchLabels[benchName]} {bRet >= 0 ? "+" : ""}{bRet.toFixed(1)}%</span>}
+            {!beforeBase && bRet != null && <span className="text-gray-400">{benchLabels[benchName]} {bRet >= 0 ? "+" : ""}{bRet.toFixed(1)}%</span>}
           </div>
         );
       })()}

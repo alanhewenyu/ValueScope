@@ -1,4 +1,4 @@
-import type { Snapshot, PortfolioSummary } from "./api";
+import type { AnnualRecord, NavHistoryPoint, Snapshot, PortfolioSummary } from "./api";
 
 export function bookDate(now = Date.now()) {
   // Beijing 06:00 is 22:00 UTC on the prior calendar day.
@@ -13,6 +13,54 @@ export function openingDate(year: number) {
 
 type Close = { date: string; close: number };
 type Official = { date: string; val: number };
+
+// A single opening close is enough for a live estimate, but not for an
+// official comparison. Never extend a sparse year with prior returns.
+export function heroWindow(points: Official[], year: number, today: string,
+  unitNavEst?: number | null, partial = false) {
+  const start = openingDate(year);
+  const annual = partial ? [] : points.filter(p => p.date >= start && p.date <= today);
+  const last = points.at(-1);
+  const estimate = unitNavEst != null && Number.isFinite(unitNavEst) && unitNavEst > 0
+    && (!last || last.date < today) ? unitNavEst : null;
+  const livePoint = !partial && estimate != null && last && annual.length > 0
+    && (annual.length === 1 || estimate !== last.val) ? estimate : null;
+  return { official: annual, estimate, livePoint };
+}
+
+export function heroPlot(window: ReturnType<typeof heroWindow>, today: string, closes: Close[]) {
+  const { official, livePoint } = window;
+  const series = livePoint == null ? official : [...official, { date: today, val: livePoint }];
+  const pv = series.map(p => 100 * (p.val / series[0].val));
+  const bench = series.length ? benchmarkSeries(closes, series[0].date, series[series.length - 1].date) : [];
+  const bv = bench.map(p => 100 * (p.val / bench[0].val));
+  return { series, pv, bench, bv };
+}
+
+export function annualChartWindow(row: AnnualRecord, snapshots: Snapshot[], navHistory: NavHistoryPoint[], liveLast: boolean) {
+  const { start, end } = row;
+  const live = liveLast && row.status === "live";
+  const inside = (p: {date: string}) => start != null && p.date >= start && p.date <= end;
+  const selected = (liveLast && !live ? snapshots.slice(0, -1) : snapshots).filter(inside);
+  const nav = (liveLast && !live ? navHistory.slice(0, -1) : navHistory).filter(inside);
+  // Never rebase an older year to a truncated history or to a later price.
+  if (!start || selected[0]?.date !== start || nav[0]?.date !== start ||
+      selected.at(-1)?.date !== end || nav.at(-1)?.date !== end) {
+    return { snapshots: [], navHistory: [], liveLast: false };
+  }
+  return { snapshots: selected, navHistory: nav, liveLast: live };
+}
+
+// Only changes in paid-in capital since the opening affect the annual reference.
+export function annualAmounts(points: NavHistoryPoint[], start: string) {
+  const first = points.findIndex(p => p.date === start);
+  if (first < 0) return [];
+  const base = points[first];
+  return points.slice(first).map(p => {
+    const reference = base.net_asset_value + (p.capital_invested - base.capital_invested);
+    return { ...p, capital_invested: reference, pnl: p.net_asset_value - reference };
+  });
+}
 
 export function usableCloses(rows: Close[]): Close[] {
   return rows.filter(p => Number.isFinite(p.close) && p.close > 0)
@@ -40,10 +88,11 @@ export function benchmarkWindow(official: Official[], rows: Close[]) {
   return null;
 }
 
-// bookDate already rolls at 06:00 Beijing. Scheduled captures skip Sun/Mon.
-export function expectedClose(bookDate: string) {
+// bookDate already rolls at 06:00 Beijing. Skip weekends and the shared New Year closure.
+export function expectedClose(bookDate: string, previous?: string) {
   const d = new Date(bookDate + "T00:00:00Z");
-  do { d.setUTCDate(d.getUTCDate() - 1); } while ([0, 6].includes(d.getUTCDay()));
+  do { d.setUTCDate(d.getUTCDate() - 1); } while ([0, 6].includes(d.getUTCDay())
+    || (d.getUTCMonth() === 0 && d.getUTCDate() === 1 && previous !== d.toISOString().slice(0, 10)));
   return d.toISOString().slice(0, 10);
 }
 
@@ -72,7 +121,7 @@ export function dailyReturnsFor(points: Official[]) {
   const returns: number[] = [];
   for (let i = 1; i < points.length; i++) {
     const prev = points[i - 1], next = points[i];
-    if (prev.val > 0 && prev.date === expectedClose(next.date)) returns.push(next.val / prev.val - 1);
+    if (prev.val > 0 && prev.date === expectedClose(next.date, prev.date)) returns.push(next.val / prev.val - 1);
   }
   return returns;
 }

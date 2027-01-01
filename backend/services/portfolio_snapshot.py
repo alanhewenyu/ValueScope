@@ -222,6 +222,17 @@ def _capture(now_cn, dry_run=False, user_id="local", force=False, *, replay=None
         conn.close()
         return None
     data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+    if scheduled and pricing.month == 1 and pricing.day == 1:
+        from backend.services.portfolio_annual import idle_opening
+        held = conn.execute(
+            "SELECT ticker,broker,currency,quantity FROM positions WHERE status='open' AND user_id=?",
+            (user_id,)).fetchall()
+        if idle_opening(conn, user_id, pricing, held):
+            conn.close()
+            # A completed no-op still runs the scheduled backup. Leave the
+            # previous close as the latest actual observation.
+            print("New Year holiday. No new valuation. Backup only.")
+            return {"skipped": "opening_holiday"}
     # Official snapshots never freeze a fallback rate. Do not persist placeholders.
     fx = {"CNY": 1.0}
     cached = cached_rates(conn) if replay is None else {}
@@ -463,18 +474,44 @@ def backup_db(keep_daily=7, *, paths=None):
     return backup_books(sources, folder, _now_cn().date(), keep_daily)
 
 
+def _wait_for_retry(seconds):
+    """Recheck wall time after a wake instead of sleeping the remaining interval."""
+    import time
+    deadline = _now_cn() + timedelta(seconds=seconds)
+    remaining = seconds
+    while remaining > 0:
+        step = min(10, remaining)
+        time.sleep(step)
+        remaining = min(remaining - step, (deadline - _now_cn()).total_seconds())
+
+
+def _already_captured(path, day):
+    from contextlib import closing
+    try:
+        uri = Path(path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as c:
+            return bool(c.execute("SELECT 1 FROM daily_snapshots WHERE user_id='local' AND date=?",
+                                  (day.isoformat(),)).fetchone())
+    except sqlite3.Error:
+        return False
+
+
 def run_morning(paths, *, sleep=None):
-    """One job per book. Only retry unfinished books, never cross the cutoff."""
-    from time import sleep as pause
+    """Retry only unfinished books. A late wake must never reprice yesterday."""
     from contextlib import closing
     from backend.services import portfolio_db as db
-    sleep = sleep or pause
+    sleep = sleep or _wait_for_retry
     start = _now_cn()
-    if start.weekday() in (6, 0) or not 6 <= start.hour < 9:
+    if start.weekday() in (6, 0) or start.hour < 6:
         print("Skipping outside scheduled close window.")
         return None
+    if start.hour >= 9:
+        complete = all(_already_captured(p, start.date()) for p in paths)
+        print("Close window passed. Backup only.", "Complete." if complete else "Missing close.")
+        return complete
     pending = list(dict.fromkeys(paths))
-    for delay in (0, 300, 900):
+    expired = 0
+    for delay in (0, 20, 60, 180, 300, 600, 600):
         now = _now_cn()
         if not pending or now.date() != start.date() or now.hour >= 9:
             break
@@ -500,14 +537,16 @@ def run_morning(paths, *, sleep=None):
                             continue
                         if now.hour >= 8 and c.execute("SELECT 1 FROM positions WHERE user_id='local' "
                                 "AND status='open' AND currency='JPY'").fetchone():
+                            pending.remove(path)
+                            expired += 1
                             continue
                     if _capture(now, scheduled=True):
                         pending.remove(path)
             except Exception as exc:
                 print("Snapshot failed:", type(exc).__name__, flush=True)
-    if pending:
-        print(f"ABORT: {len(pending)} book(s) incomplete after scheduled attempts.")
-    return not pending
+    if pending or expired:
+        print(f"ABORT: {len(pending) + expired} book(s) incomplete after scheduled attempts.")
+    return not pending and not expired
 
 
 def run_scheduled(paths):
@@ -529,4 +568,12 @@ if __name__ == "__main__":
             with bind_portfolio(path):
                 take_snapshot(dry_run=True)
     else:
+        # The local launchd job may start during a brief maintenance wake.
+        # Hold idle sleep only for this process, without changing power settings.
+        if sys.platform == "darwin" and 6 <= _now_cn().hour < 9:
+            import subprocess
+            try:
+                subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+            except OSError:
+                print("Idle sleep protection unavailable.", flush=True)
         sys.exit(run_scheduled(paths))

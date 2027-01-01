@@ -941,15 +941,10 @@ def _fund_nav_pair(items: list[dict], code: str, source: str):
 
     nav_date, nav = rows[0]
     prev_nav = rows[1][1] if len(rows) > 1 else None
-    today = datetime.date.today()
-    # Fund NAVs normally publish after market close.  On a weekday, yesterday's
-    # NAV is current and must retain the preceding NAV as the daily-return base.
-    # Zero the move only on weekends or when the feed is genuinely behind the
-    # latest expected business date.
-    expected = today - datetime.timedelta(days=1)
-    while expected.weekday() >= 5:
-        expected -= datetime.timedelta(days=1)
-    if today.weekday() >= 5 or nav_date < expected:
+    # Keep the provider pair intact across midnight. Daily attribution checks
+    # the ledger day again at read time, including on 60-second cache hits.
+    from .portfolio_calendar import book_day, previous_weekday
+    if nav_date < previous_weekday(book_day()):
         prev_nav = nav
 
     payload = {
@@ -1289,7 +1284,7 @@ def fetch_price(ticker: str, regular_only: bool = False, *,
                 source = 'fmp'
                 logger.warning("FMP fallback succeeded for %s", ticker)
             except Exception as e_fmp:
-                logger.warning("FMP fallback failed for %s: %s", ticker, e_fmp)
+                logger.warning("FMP fallback failed for %s: %s", ticker, type(e_fmp).__name__)
 
     # Central weekend guard — covers EVERY source (yfinance, FMP fallback,
     # eastmoney): when the exchange has no session today, price is the last
@@ -1300,7 +1295,7 @@ def fetch_price(ticker: str, regular_only: bool = False, *,
     # US trading windows can begin on Sunday 20:00 NY — still "weekend"
     # by weekday, but a live session whose move belongs to Monday.
     if (result[0] is not None and result[2] is not None
-            and source != 'xueqiu' and _exchange_weekend(ticker)
+            and source != 'xueqiu' and not _FUND_CODE_RE.match(ticker) and _exchange_weekend(ticker)
             and not (_xueqiu_us_symbol(ticker) and _us_day(_ny_now()).weekday() < 5)):
         result = (result[0], result[1], result[0])
 
@@ -1319,10 +1314,33 @@ def fetch_price(ticker: str, regular_only: bool = False, *,
     return result[0], result[1]
 
 
-def get_previous_close(ticker: str) -> float | None:
+def last_dated_quote(ticker, currency):
+    """Read one cache entry for display only. Never refresh its TTL or use it for a close."""
+    cached = _price_cache.get(ticker)
+    if not cached or len(cached) < 7:
+        return None
+    value, ccy, _, fetched, source, asof, stale = cached
+    if (ccy != currency or stale or not asof or not value or not isfinite(value)
+            or value <= 0 or not 0 <= _time.time() - fetched <= 72 * 3600):
+        return None
+    return value, source, asof
+
+
+def get_previous_close(ticker: str, *, day=None) -> float | None:
     """Get cached previous close price for a ticker. Call fetch_price first."""
     cached = _price_cache.get(ticker)
     if cached:
+        if _FUND_CODE_RE.match(ticker):
+            from .portfolio_calendar import book_day
+            try:
+                nav_day = datetime.date.fromisoformat(cached[5])
+            except (TypeError, ValueError, IndexError):
+                return None
+            day = day or book_day()
+            if nav_day > day:
+                return None
+            if nav_day < day:
+                return cached[0]  # unchanged mark until this book day's NAV arrives
         if _xueqiu_us_symbol(ticker):
             now = _ny_now()
             fetched = datetime.datetime.fromtimestamp(cached[3], now.tzinfo)
@@ -1417,7 +1435,7 @@ def fetch_fx_rate(currency: str) -> float | None:
             result = price
             logger.warning("FMP FX fallback succeeded for %s", currency)
         except Exception as e_fmp:
-            logger.warning("FMP FX fallback failed for %s: %s", currency, e_fmp)
+            logger.warning("FMP FX fallback failed for %s: %s", currency, type(e_fmp).__name__)
 
     # Last resort: exchangerate.host (free, no key needed)
     if result is None:
@@ -1470,7 +1488,9 @@ def get_fx_rates(db_path: str | None = None) -> dict[str, float]:
     try:
         from concurrent.futures import wait
         jobs = {_pool.submit(fetch_fx_rate, c): c for c in _fx_currencies}
-        done, _ = wait(jobs, timeout=15)
+        done, pending = wait(jobs, timeout=15)
+        for job in pending:
+            job.cancel()
     except RuntimeError:
         done = ()
     _updated = []
@@ -1545,6 +1565,8 @@ def refresh_all_prices(db_path: str | None = None, timeout: float = 25.0, *, tic
             except Exception:
                 pass
     except (FuturesTimeoutError, TimeoutError):
+        for job in futures:
+            job.cancel()
         logger.warning("refresh_all_prices timed out after %.0fs, got %d/%d prices",
                        timeout, len(results), len(tickers))
 

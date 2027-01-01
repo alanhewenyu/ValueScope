@@ -18,7 +18,9 @@ def books(monkeypatch, tmp_path):
     monkeypatch.setattr(quotes, "get_fx_rates", lambda **kw: {"CNY": 1, "USD": 7})
     monkeypatch.setattr(quotes, "refresh_all_prices", lambda **kw: {"T": (10, "CNY")})
     monkeypatch.setattr(quotes, "fetch_price", lambda *a, **kw: (10, "CNY"))
-    monkeypatch.setattr(quotes, "get_previous_close", lambda t: 9)
+    previous = quotes.get_previous_close
+    monkeypatch.setattr(quotes, "get_previous_close",
+                        lambda t, **kw: previous(t, **kw) if quotes._FUND_CODE_RE.match(t) else 9)
     monkeypatch.setattr(flex, "fetch_statement", Mock(side_effect=AssertionError("unexpected Flex call")))
     for i, path in enumerate(paths):
         db.init_db(path)
@@ -113,8 +115,10 @@ def test_flex_daytime_http_cost_is_one_explicit_decision(books, monkeypatch):
 
 
 @pytest.mark.parametrize("qty,fill,kind", [(15, 5, "qty"), (6, -4, "qty"), (0, -10, "missing_ibkr")])
-def test_daytime_flex_trade_choices(books, monkeypatch, qty, fill, kind):
-    day = "2026-12-28"
+@pytest.mark.parametrize("day", ["2026-12-28", "2026-12-31"])
+def test_daytime_flex_trade_choices(books, monkeypatch, qty, fill, kind, day):
+    if day == "2026-12-31":
+        morning(monkeypatch)
     source = statement(day=day)
     stmt = source["accounts"]["X"]
     stmt["trades"] = [dict(ticker="Q", quantity=fill, price=12, fee=0, currency="USD", date=day)]
@@ -557,3 +561,89 @@ def test_dated_creation_at_end_of_december(books, monkeypatch):
     with db.get_conn() as c:
         c.execute("UPDATE positions SET created_at='2026-12-31 10:00:00'")
     assert s.take_snapshot()["net_assets"] == 1100
+
+@pytest.mark.parametrize("day", ["2026-12-30", "2026-12-31"])
+def test_annual_flex_is_preview_only_until_user_selects(books, monkeypatch, day):
+    s = morning(monkeypatch)
+    assert s.take_snapshot()
+    source = statement(day=day)
+    monkeypatch.setattr(flex, "fetch_statement", lambda: source)
+    item = [{"kind":"cash", "ticker":"USD"}]
+    with db.get_conn() as c:
+        def history():
+            return [c.execute("SELECT * FROM " + table + " ORDER BY rowid").fetchall()
+                    for table in ("daily_snapshots", "ytd_baseline_prices")]
+        original = history()
+        assert all(original)
+        preview = flex.reconcile(c)
+        assert not preview["stale"] and preview["statement_status"] == "earlier"
+        assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='dividend_log'").fetchone()
+        assert not flex.apply_diffs(c, item)["applied"]
+        assert not flex.apply_diffs(c, item, revision="changed")["applied"]
+        assert flex.apply_diffs(c, item, revision=preview["revision"])["applied"]
+        assert history() == original
+
+
+@pytest.mark.parametrize("day,stale", [("2026-12-31", True), ("2026-12-24", False)])
+def test_year_boundary_unsafe_flex_remains_read_only(books, monkeypatch, day, stale):
+    morning(monkeypatch)
+    monkeypatch.setattr(flex, "fetch_statement", lambda: statement(day=day, stale=stale))
+    with db.get_conn() as c:
+        preview = flex.reconcile(c)
+        assert preview["stale"]
+        assert not flex.apply_diffs(c, [{"kind":"cash", "ticker":"USD"}],
+                                    revision=preview["revision"])["applied"]
+
+
+def test_wake_retry_after_slow_network(books, monkeypatch):
+    s = morning(monkeypatch)
+    delays = []
+    calls = []
+    def fetch(*a, **kw):
+        calls.append(db.current_path())
+        return [None if len(calls) <= 3 else 10]
+    monkeypatch.setattr(s, "_closing_prices", fetch)
+    assert s.run_morning(books[:1], sleep=delays.append)
+    assert delays[0] <= 30 and len(calls) == 4
+
+
+def test_retry_cannot_cross_morning_cutoff(books, monkeypatch):
+    s = morning(monkeypatch)
+    clock = [datetime(2027, 1, 1, 7, 55, tzinfo=cal.CN)]
+    monkeypatch.setattr(s, "_now_cn", lambda: clock[0])
+    with db.get_conn() as c:
+        c.execute("UPDATE positions SET currency='JPY'")
+    failed = Mock(return_value=None)
+    monkeypatch.setattr(s, "_capture", failed)
+    def wake(_):
+        clock[0] = clock[0].replace(hour=8)
+    assert not s.run_morning(books[:1], sleep=wake)
+    assert failed.call_count == 1
+
+
+def test_late_wake_backs_up_and_reports_missed_close_without_repricing(books, monkeypatch):
+    s = morning(monkeypatch)
+    monkeypatch.setattr(s, "_now_cn", lambda: datetime(2027, 1, 1, 10, 0, tzinfo=cal.CN))
+    monkeypatch.setattr(s, "_capture", lambda *a, **kw: pytest.fail("late pricing"))
+    backup = Mock(return_value=True)
+    monkeypatch.setattr(s, "backup_db", backup)
+    assert s.run_scheduled(books) == 1
+    backup.assert_called_once_with(paths=tuple(books))
+
+
+@pytest.mark.parametrize("asof,expected", [("2026-12-31",0),("2027-01-04",10),("2026-12-30",None)])
+def test_fund_daily_uses_nav_date_not_fetch_date(books,monkeypatch,asof,expected):
+    from backend.services.portfolio_holdings import build_holdings
+    now = datetime(2027, 1, 4, 17, tzinfo=cal.CN)
+    monkeypatch.setattr(cal, "now_cn", lambda: now)
+    code = "000001"
+    monkeypatch.setattr(quotes, "_price_cache", {code:(10,"CNY",9,0,"fund_nav",asof,False)})
+    with db.get_conn() as c:
+        c.execute("UPDATE positions SET ticker=?,market='基金'",(code,))
+        positions = [dict(p) for p in c.execute("SELECT * FROM positions")]
+        db.record_ytd_baselines(c,2027,{(code,"B"):(10,"CNY",10,8)},"2026-12-31")
+        result = build_holdings(c,"local",cal.book_day(),positions,{}, {code:(10,"CNY")},{"CNY":1},{},{})
+        h = result["holdings"][0]
+        assert h["price"] == 10 and h["price_date"] == asof
+        assert h["daily_pnl_cny"] == result["summary"]["daily_pnl_cny"] == expected
+        assert h["ytd_pnl_cny"] == (None if expected is None else 0)

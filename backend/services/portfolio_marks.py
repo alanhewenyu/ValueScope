@@ -5,6 +5,14 @@ from datetime import date
 from backend.services.portfolio_calendar import now_cn, book_day, close_day, previous_weekday
 
 
+def _recent(asof, ticker):
+    try:
+        today = book_day()
+        return close_day(previous_weekday(today), ticker) <= date.fromisoformat(asof) <= today
+    except (ValueError, TypeError):
+        return False
+
+
 def mark(position, quotes):
     ticker = position["ticker"]
     value, currency = quotes.get(ticker, (None, None))
@@ -12,13 +20,13 @@ def mark(position, quotes):
                or currency != position["currency"])
     stale = missing or prices.is_price_stale(ticker)
     asof = prices.get_price_as_of(ticker) if not missing else None
+    if ticker not in quotes:
+        cached = prices.last_dated_quote(ticker, position["currency"])
+        if cached and _recent(cached[2], ticker):
+            return {"price": cached[0], "price_stale": True, "price_date": cached[2],
+                    "price_source": cached[1], "price_session": None, "price_delay_min": 0}
     if asof:
-        try:
-            today = book_day()
-            oldest = close_day(previous_weekday(today), ticker)
-            stale |= not oldest <= date.fromisoformat(asof) <= today
-        except (ValueError, TypeError):
-            stale = True
+        stale |= not _recent(asof, ticker)
     return {
         "price": None if missing else value,
         "price_stale": stale,
@@ -40,6 +48,8 @@ def quality(marks, fx):
     }
 
 def reference(ticker, market, day):
+    if prices._FUND_CODE_RE.match(ticker):
+        return prices.get_previous_close(ticker, day=day)
     # The NY overnight roll occurs after the Beijing ledger rolls. Do not
     # apply yesterday's move to today's book in the intervening hours.
     if market in ("US", "美股") and prices._us_day(prices._ny_now()) != day:

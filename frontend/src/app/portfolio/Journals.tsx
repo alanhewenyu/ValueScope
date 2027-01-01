@@ -37,7 +37,7 @@ export function PnlJournal({ locale, snapshots }: { locale: string; snapshots: S
       const prevNa = prev.net_assets;
       const prevCap = prev.capital;
       const prevNetPnl = (prevNa != null && prevCap != null) ? prevNa - prevCap : prev.total_pnl_cny;
-      if (prev.date === expectedClose(s.date) && netPnl != null && prevNetPnl != null) {
+      if (prev.date === expectedClose(s.date, prev.date) && netPnl != null && prevNetPnl != null) {
         deltaPnl = netPnl - prevNetPnl;
         const denom = cap ?? prevNa ?? 0;
         deltaPnlPct = denom > 0 ? (deltaPnl / denom) * 100 : null;

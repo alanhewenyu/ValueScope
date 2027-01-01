@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useState, useEffect, useMemo } from "react";
-import { bookDate, openingDate, benchmarkWindow, benchmarkSeries, dateAxis, onOrBefore } from "@/lib/portfolio-comparison";
+import { annualAmounts, bookDate, openingDate, benchmarkWindow, benchmarkSeries, dateAxis, onOrBefore } from "@/lib/portfolio-comparison";
 import { type PortfolioHistory } from "@/lib/portfolio-history";
 import { formatNumber } from "@/lib/format";
-import { type Snapshot, type NavHistoryPoint, type BenchmarkPoint, type BenchmarkResponse } from "@/lib/api";
+import { type AnnualRecord, type Snapshot, type NavHistoryPoint, type BenchmarkPoint, type BenchmarkResponse } from "@/lib/api";
 import { pnlColor, pnlSign, pctStr, SectionTitle } from "./PortfolioUI";
 
 // ══════════════════════════════════════════
@@ -93,12 +93,13 @@ function buildIndexedChart(
   return { portIndexed, portLabel, lastUnitNav, windowRet, startDate, endDate, benchIndexed, yMin, yMax, axis, toX, toY, portPath, paths, yLabels, xLabels, alphas };
 }
 
-export function PerformanceChart({ history, navHistory, snapshots = [], locale, liveLast }: {
+export function PerformanceChart({ history, navHistory, snapshots = [], locale, liveLast, range, setRange, annual }: {
+  annual?: AnnualRecord;
   history: PortfolioHistory; navHistory: NavHistoryPoint[]; snapshots?: Snapshot[]; locale: string;
+  range: string; setRange: (range: string) => void;
   /** True when the last point is the intraday estimate, not an official snapshot. */
   liveLast?: boolean;
 }) {
-  const [range, setRange] = useState<string>("2Y");
   // "twr" = indexed unit-NAV view (what the hero links to); "nav" = ¥ NAV/Capital.
   // Both prefs persist — the benchmark toggle resetting on every visit is
   // exactly how the TWR curve used to "disappear"
@@ -134,6 +135,8 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
   }, [benchLoading, earliest, asOf, key, history]);
 
   const filteredNav = useMemo(() => {
+    // Annual rows already bound both ends, including the legacy first year.
+    if (annual) return view === "nav" && annual.dietz_start ? annualAmounts(navHistory, annual.dietz_start) : navHistory;
     if (range === "All") return navHistory;
     const now = new Date(bookDate());
     let cutoff: Date;
@@ -147,25 +150,27 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
     else cutoff = new Date(now.getTime() - 1095 * 86400000);
     const start = cutoff.toISOString().slice(0, 10);
     return navHistory.filter(p => p.date >= start);
-  }, [navHistory, range, snapshots]);
+  }, [navHistory, range, snapshots, view, annual]);
 
   const indexed = useMemo(() => view === "twr" && filteredNav.length >= 2
     ? buildIndexedChart(filteredNav, snapshots, benchData ?? {}, locale, liveLast)
     : null, [view, filteredNav, snapshots, benchData, locale, liveLast]);
 
   if (filteredNav.length < 2 || (view === "twr" && !indexed)) return <div className="p-4 text-sm text-gray-500">
-    {locale === "zh" ? "区间内净值点不足" : "Not enough observations"}
+    {annual?.opening_only
+      ? (locale === "zh" ? "年初基准已确认，等待首个交易日。" : "Opening NAV confirmed. Waiting for the first session.")
+      : (locale === "zh" ? "区间内净值点不足" : "Not enough observations")}
     <button className="ml-3 text-blue-600" onClick={() => setRange("All")}>{locale === "zh" ? "查看全部" : "Show all"}</button>
   </div>;
 
   const lastNav = filteredNav[filteredNav.length - 1].net_asset_value;
   const lastCap = filteredNav[filteredNav.length - 1].capital_invested;
-  const lastPnl = filteredNav[filteredNav.length - 1].pnl;
+  const lastPnl = annual?.net_pnl ?? filteredNav[filteredNav.length - 1].pnl;
 
   if (indexed) {
     const { portIndexed, portLabel, lastUnitNav, windowRet, startDate, endDate, benchIndexed, yMin, yMax, axis, toX, toY, portPath, paths, yLabels, xLabels, alphas } = indexed;
     const benchLag = Object.entries(response?.delays ?? {});
-    const benchMissing = showBenchmarks && !benchLoading && alphas.length < 4;
+    const benchMissing = showBenchmarks && !benchLoading && alphas.length < 4 && portIndexed.length - (liveLast ? 1 : 0) >= 2;
     return (
       <>
         <SectionTitle
@@ -294,6 +299,7 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
   }
 
   // ── Absolute NAV mode (no benchmarks) ──
+  const capitalLabel = annual ? (locale === "zh" ? "期初净资产 + 净入金" : "Opening NAV + net flows") : "Capital";
   const navVals = filteredNav.map((p) => p.net_asset_value);
   const capVals = filteredNav.map((p) => p.capital_invested);
   const allVals = [...navVals, ...capVals];
@@ -324,7 +330,10 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
   return (
     <>
       <SectionTitle
-        note={locale === "zh"
+        note={annual ? (locale === "zh"
+          ? `自 ${annual.dietz_start} 起，虚线表示期初净资产加期间净入金，阴影表示期间净盈亏。`
+          : `Since ${annual.dietz_start}, the dashed line tracks opening NAV plus net flows. Shading shows period P&L.`)
+          : locale === "zh"
           ? "* Portfolio NAV = 净资产值 (资产总值 − 杠杆)。Net P&L = NAV − Capital\n* Capital = 实收资本 = 期初冻结值 + 累计净入金流水（出金全额扣减，含已消费利润的累计盈亏保留在 Net P&L 中）\n* 阴影区域 = Net P&L (NAV 与 Capital 之间差值)"
           : "* Portfolio NAV = Net Asset Value (Total Assets − Leverage). Net P&L = NAV − Capital\n* Capital = paid-in capital: frozen opening value + net recorded flows (withdrawals deduct in full, so Net P&L keeps lifetime profit incl. consumed)\n* Shaded area = Net P&L (gap between NAV and Capital)"}>
         {locale === "zh" ? "业绩走势" : "Performance"}
@@ -380,9 +389,9 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
                 <rect x={tipX} y={PAD.t + 2} width="148" height="52" rx="4" fill="rgba(17,24,39,0.9)" />
                 <text x={tipX + 6} y={PAD.t + 14} fill="#d1d5db" fontSize="8" fontFamily="monospace">{hp.date}</text>
                 <text x={tipX + 6} y={PAD.t + 25} fill="#93c5fd" fontSize="8" fontFamily="monospace">NAV ¥{formatNumber(hNav)}</text>
-                <text x={tipX + 6} y={PAD.t + 36} fill="#d1d5db" fontSize="8" fontFamily="monospace">Capital ¥{formatNumber(hCap)}</text>
+                <text x={tipX + 6} y={PAD.t + 36} fill="#d1d5db" fontSize="8" fontFamily="monospace">{annual ? "Base" : "Capital"} ¥{formatNumber(hCap)}</text>
                 <text x={tipX + 6} y={PAD.t + 47} fill={hPnl >= 0 ? "#fca5a5" : "#86efac"} fontSize="8" fontFamily="monospace">
-                  P&L ¥{pnlSign(hPnl)} ({hPct > 0 ? "+" : ""}{hPct.toFixed(1)}%)
+                  P&L ¥{pnlSign(hPnl)} {!annual && `(${pctStr(hPct)})`}
                 </text>
               </g>
             );
@@ -392,10 +401,10 @@ export function PerformanceChart({ history, navHistory, snapshots = [], locale, 
         <div className="flex flex-wrap gap-4 mt-2 text-xs font-mono">
           <span className="flex items-center gap-1.5"><span className="w-4 h-0.5 bg-blue-500 inline-block" /> Portfolio NAV: ¥{formatNumber(lastNav)}</span>
           <span className="flex items-center gap-1.5">
-            <span className="w-4 h-0.5 bg-gray-400 inline-block" style={{ borderTop: "1.5px dashed #9ca3af", height: 0 }} /> Capital: ¥{formatNumber(lastCap)}
+            <span className="w-4 h-0.5 bg-gray-400 inline-block" style={{ borderTop: "1.5px dashed #9ca3af", height: 0 }} /> {capitalLabel} ¥{formatNumber(lastCap)}
           </span>
           <span className={`${pnlColor(lastPnl)}`}>
-            Net P&L: ¥{pnlSign(lastPnl)} ({lastCap > 0 ? pctStr((lastPnl / lastCap) * 100) : "—"})
+            Net P&L ¥{pnlSign(lastPnl)} ({annual ? `Dietz ${pctStr(annual.dietz)}` : lastCap > 0 ? pctStr((lastPnl / lastCap) * 100) : "—"})
           </span>
         </div>
       </div>

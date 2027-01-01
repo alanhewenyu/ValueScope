@@ -145,7 +145,9 @@ export function IbkrReconBanner({ recon, locale, onApplied }: {
     : recon.statement_status === "prior_year" ? (zh ? "往年报表" : "prior year")
     : recon.statement_status === "invalid_date" ? (zh ? "报表日期异常" : "invalid statement date")
     : (zh ? "报表未验证" : "unverified statement");
-  const staleNote = readOnly ? (zh ? `，${reason}，仅供核对` : `, ${reason}, review only`) : "";
+  const staleNote = readOnly ? (zh ? `，${reason}，仅供核对` : `, ${reason}, review only`)
+    : recon.statement_status === "earlier"
+      ? (zh ? "，较早报表，请核对后应用" : ", earlier statement, review before applying") : "";
   if (!recon.diffs) return null;
   const autoDiffs = readOnly ? [] : recon.diffs.filter((d) => !d.buy_check?.block && RECON_AUTO_KINDS.includes(d.kind));
 

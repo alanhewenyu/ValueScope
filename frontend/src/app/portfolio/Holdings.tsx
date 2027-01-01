@@ -203,12 +203,14 @@ export function HoldingsTable({ holdings, locale, onEdit, onTrade, compact, onSh
                   <td className={`text-right px-2 py-1.5 whitespace-nowrap ${h.price_stale ? "text-gray-400 italic" : ""}`}>
                     {h.price == null ? (locale === "zh" ? "缺价·按成本" : "At cost") : fmtNum(h.price)}
                     {h.price_date && (
-                      <span className="ml-1 text-[10px] text-gray-400" title={locale === "zh" ? `行情日期 ${h.price_date}` : `Quote date ${h.price_date}`}>
+                      <span className="ml-1 text-[10px] text-gray-400" title={h.price_source === "year_open"
+                        ? (locale === "zh" ? `年初基准，以 ${h.price_date} 组合快照定价` : `Opening mark from the ${h.price_date} portfolio close`)
+                        : (locale === "zh" ? `行情日期 ${h.price_date}` : `Quote date ${h.price_date}`)}>
                         {h.price_date.slice(5)}
                       </span>
                     )}
                     {h.price_stale && h.price != null && (
-                      <span className="ml-0.5 text-[10px] text-amber-600 dark:text-amber-500" title={locale === "zh" ? "数据源暂时不可用，显示最后一次成功取得的净值" : "Provider unavailable; showing the last successfully fetched NAV"}>⚠</span>
+                      <span className="ml-0.5 text-[10px] text-amber-600 dark:text-amber-500" title={locale === "zh" ? "报价已过期，仅供估算，暂停计算盘中回报" : "Stale quote used for estimates only. Live returns withheld."}>⚠</span>
                     )}
                     {h.price != null && h.price_session === "close" && (
                       <span className="ml-1 text-[10px] text-amber-600 dark:text-amber-500"

@@ -6,6 +6,7 @@ import PortfolioPreview from "@/components/PortfolioPreview";
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { bookDate, openingDate, dailyStats, dailyCoverage, weeklyResult } from "@/lib/portfolio-comparison";
 import { createPortfolioHistory } from "@/lib/portfolio-history";
+import { needsQuoteRecovery, scheduleQuoteRecovery } from "@/lib/portfolio-recovery";
 import { formatNumber } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSettings } from "@/lib/settings";
@@ -225,6 +226,19 @@ export default function PortfolioPage() {
     load(ac.signal);
     return () => ac.abort();
   }, [load, canLoad]);
+
+  const degraded = !!data && needsQuoteRecovery(data.summary, data.holdings.length);
+  useEffect(() => {
+    if (!canLoad || !hasBook || !degraded || loading || panelOpen) return;
+    const id = requestId.current;
+    return scheduleQuoteRecovery(async signal => {
+      if (id !== requestId.current) return true;
+      const next = await getPortfolioHoldings(signal);
+      if (signal.aborted || id !== requestId.current) return true;
+      setData(next);
+      return !needsQuoteRecovery(next.summary, next.holdings.length);
+    });
+  }, [activePortfolio, canLoad, hasBook, degraded, loading, panelOpen]);
 
   useEffect(() => {
     if (!hasBook || panelOpen) return;
@@ -535,9 +549,19 @@ export default function PortfolioPage() {
                       : ` Missing prices or opening values for ${data.summary.ytd_missing} positions.`)}
                   </div>
                 )}
-                <HeroSummary history={history} partial={!!data.summary.year_gap} key={year + activePortfolio} year={year} pricedDate={data.summary.unit_nav_priced_on} locale={locale} onGoPerformance={() => setPageTab("performance")}
-                  unitNav={data.summary.unit_nav} unitNavEst={data.summary.unit_nav_est}
-                  unitNavDate={data.summary.unit_nav_date} ytdMwr={data.summary.ytd_mwr} />
+                {data.summary.annual_records?.[0]?.opening_only ? (
+                  <button type="button" onClick={() => setPageTab("performance")}
+                    className="w-full mb-4 p-4 text-left rounded-xl border border-gray-200 dark:border-gray-800 hover:border-blue-300">
+                    <span className="text-xs text-gray-500">{year} TWR · {data.summary.year_open_date}</span>
+                    <span className="block text-2xl font-semibold">{data.summary.annual_records[0].twr?.toFixed(1)}%</span>
+                    <span className="text-sm">{locale === "zh" ? "期初单位净值" : "Opening NAV"} {data.summary.unit_nav?.toFixed(4)}</span>
+                    <span className="ml-3 text-xs text-gray-500">{locale === "zh"
+                      ? "休市中，业绩按上年收盘计算。资产余额按当前汇率折算。"
+                      : "Markets closed. Returns use the year-end close. Balances use current FX."}</span>
+                  </button>
+                ) : <HeroSummary history={history} partial={!!data.summary.year_gap} key={year + activePortfolio} year={year} pricedDate={data.summary.unit_nav_priced_on} locale={locale} onGoPerformance={() => setPageTab("performance")}
+                  unitNav={data.summary.unit_nav} unitNavEst={data.summary.annual_records?.[0]?.closing_nav ?? data.summary.unit_nav_est}
+                  unitNavDate={data.summary.unit_nav_date} ytdMwr={data.summary.ytd_mwr} />}
                 {/* ── KPI Row 1: Asset Overview ── */}
                 <div className="flex flex-wrap gap-2 mb-2">
                   <KpiCard label={locale === "zh" ? "资产总值" : "Total Assets"} value={`¥${formatNumber(data.summary.equity_cny + data.summary.cash_cny)}`}
@@ -641,7 +665,9 @@ export default function PortfolioPage() {
             {pageTab === "performance" && (
               <>
                 <PerformanceSection history={history} key={`perf-${refreshKey}`} locale={locale}
-                  liveUnitNav={data.summary.unit_nav_est} liveCapital={data.summary.capital} liveNetAssets={data.summary.stale_price_count ? null : data.summary.net_assets} />
+                  records={data.summary.annual_records}
+                  liveUnitNav={data.summary.annual_records?.[0]?.opening_only ? null : data.summary.annual_records?.[0]?.closing_nav ?? data.summary.unit_nav_est}
+                  liveCapital={data.summary.capital} liveNetAssets={data.summary.stale_price_count ? null : data.summary.net_assets} />
                 <ReturnAttribution data={data} holdings={data.holdings} closedTrades={allClosedTrades} dividends={dividendLedger?.by_ticker ?? {}} locale={locale} />
               </>
             )}
